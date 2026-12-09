@@ -233,6 +233,11 @@ body.dark-store .status.ready, body.dark-store .status.done { background: #12291
 body.dark-store .status.out { background: #241a33; color: #c4b5fd; }
 body.dark-store .status.cancelled { background: #3d1418; color: #fda4af; }
 body.dark-store .status.scheduled { background: #3d2c10; color: #fcd34d; border-color: #6b4d16; }
+/* Pílulas do hero (página inicial e vitrine): sem esta regra o texto
+   herdava --ink claro (#f5efe8) sobre o fundo branco da pílula —
+   branco sobre branco, ilegível. No tema escuro a pílula é escura
+   com texto claro. */
+body.dark-store .pill { background: rgba(0,0,0,.38); color: #f5efe8; border: 1px solid rgba(255,255,255,.25); }
 
 /* ---------- Cartão de produto do painel do dono ---------- */
 /* Nome e descrição usam a largura toda em cima; os dois preços ficam

@@ -982,7 +982,7 @@ const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- Avisos sonoros (Web Audio API, sem arquivo externo) ----------
 // Mesmo modelo do app da barbearia: quando chega um pedido novo ou um
-// pedido muda de status, o painel do dono toca um bip curto. O navegador
+// pedido muda de status, o painel do dono toca 5 bips altos. O navegador
 // só libera áudio depois da primeira interação do usuário com a página
 // — por isso o primeiro bip pode não tocar antes de um toque.
 let somLigado = localStorage.getItem('gasSom') !== 'off';
@@ -994,7 +994,7 @@ function ensureAudio() {
   } catch (e) { /* sem áudio neste navegador */ }
 }
 document.addEventListener('pointerdown', ensureAudio);
-function beep(times = 2) {
+function beep(times = 5) {
   if (!somLigado) return;
   try {
     ensureAudio(); if (!audioCtx) return;
@@ -1005,7 +1005,7 @@ function beep(times = 2) {
       o.type = 'sine'; o.frequency.value = 880;
       const s = t0 + i * 0.22;
       g.gain.setValueAtTime(0.0001, s);
-      g.gain.exponentialRampToValueAtTime(0.18, s + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.9, s + 0.02);
       g.gain.exponentialRampToValueAtTime(0.0001, s + 0.2);
       o.start(s); o.stop(s + 0.22);
     }
@@ -1180,7 +1180,7 @@ async function renderOwnerOrders(body, biz) {
       // atualização automática roda a cada 20 s). Na primeira carga não
       // toca. Ações do próprio dono passam { silent: true }.
       const sig = orders.map((o) => `${o.id}:${o.status}:${o.payment_status}`).join('|');
-      if (!opts.silent && ownerOrdersSig && sig !== ownerOrdersSig) beep(2);
+      if (!opts.silent && ownerOrdersSig && sig !== ownerOrdersSig) beep(5);
       ownerOrdersSig = sig;
       const drivers = data.drivers || [];
       const byId = Object.fromEntries(drivers.map((d) => [d.id, d]));

@@ -404,7 +404,7 @@ function productCard(p) {
   const mode = (inCart && inCart.mode) || pendingMode[p.id] || 'troca';
   const out = Number(p.stock_full || 0) <= 0;
   const img = p.image_url ? `<img src="${esc(p.image_url)}" alt="">` : '';
-  return `<div class="menu-item ${out ? 'unavailable' : ''}" ${out ? '' : `data-add-card="${p.id}"`}>
+  return `<div class="menu-item ${out ? 'unavailable' : ''}" data-card-id="${p.id}" ${out ? '' : `data-add-card="${p.id}"`}>
     ${img}
     <div class="info">
       <strong>${esc(p.name)}</strong>
@@ -429,6 +429,34 @@ function renderCartBar() {
   slot.innerHTML = `<div class="cart-bar" id="cart-bar"><span>🛒 ${n} ${n === 1 ? 'item' : 'itens'}</span><span>${fmt(cartSubtotal())} · Ver carrinho</span></div>`;
   $('#cart-bar').addEventListener('click', openCheckout);
 }
+// Atualização cirúrgica de UM cartão da vitrine (chip Troca/Completo,
+// +/−, adicionar): mexe só nos nós que mudaram — chips, preço, contador
+// — e na barra do carrinho. NÃO re-renderiza a vitrine: antes, cada
+// clique chamava renderStorefront(), que apagava a tela com "Carregando…",
+// buscava a vitrine de novo e reconstruía todo o DOM (o piscar a cada
+// clique). Os handlers são delegados no document, então trocar o HTML
+// interno de .qty não perde nenhum listener.
+function refreshProductCard(id) {
+  if (!storefront) return;
+  const p = (storefront.products || []).find((x) => String(x.id) === String(id));
+  const card = document.querySelector(`[data-card-id="${id}"]`);
+  if (!p || !card) return;
+  const inCart = cart[id];
+  const mode = (inCart && inCart.mode) || pendingMode[id] || 'troca';
+  card.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  const priceEl = card.querySelector('.price');
+  if (priceEl) priceEl.textContent = `${fmt(productPrice(p, mode))} ${mode === 'troca' ? '(na troca)' : '(completo)'}`;
+  const qtyEl = card.querySelector('.qty');
+  if (qtyEl) {
+    const out = Number(p.stock_full || 0) <= 0;
+    qtyEl.innerHTML = inCart
+      ? `<button data-dec="${p.id}" aria-label="Remover um">−</button><strong>${inCart.qty}</strong><button data-inc="${p.id}" aria-label="Adicionar um">+</button>`
+      : `<button data-add="${p.id}" ${out ? 'disabled' : ''} aria-label="Adicionar">+</button>`;
+  }
+  renderCartBar();
+}
 document.addEventListener('click', (e) => {
   const modeBtn = e.target.closest('[data-mode]');
   if (modeBtn && storefront) {
@@ -437,20 +465,20 @@ document.addEventListener('click', (e) => {
     // guarda o modo escolhido e atualiza o preço na hora.
     pendingMode[id] = modeBtn.dataset.mode;
     if (cart[id]) { cart[id].mode = modeBtn.dataset.mode; saveCart(currentSlug); }
-    renderStorefront(currentSlug);
+    refreshProductCard(id);
     return;
   }
   const add = e.target.closest('[data-add]');
   if (add && storefront) {
     const id = add.dataset.add;
     cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' };
-    saveCart(currentSlug); renderStorefront(currentSlug);
+    saveCart(currentSlug); refreshProductCard(id);
     return;
   }
   const inc = e.target.closest('[data-inc]');
   if (inc && storefront) {
     const id = inc.dataset.inc;
-    if (cart[id]) { cart[id].qty = Math.min(20, cart[id].qty + 1); saveCart(currentSlug); renderStorefront(currentSlug); }
+    if (cart[id]) { cart[id].qty = Math.min(20, cart[id].qty + 1); saveCart(currentSlug); refreshProductCard(id); }
     return;
   }
   const dec = e.target.closest('[data-dec]');
@@ -459,7 +487,7 @@ document.addEventListener('click', (e) => {
     if (cart[id]) {
       cart[id].qty -= 1;
       if (cart[id].qty <= 0) delete cart[id];
-      saveCart(currentSlug); renderStorefront(currentSlug);
+      saveCart(currentSlug); refreshProductCard(id);
     }
     return;
   }
@@ -470,7 +498,7 @@ document.addEventListener('click', (e) => {
     const id = card.dataset.addCard;
     if (cart[id]) { cart[id].qty = Math.min(20, cart[id].qty + 1); }
     else { cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' }; }
-    saveCart(currentSlug); renderStorefront(currentSlug);
+    saveCart(currentSlug); refreshProductCard(id);
   }
 });
 

@@ -156,6 +156,11 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .modal h3 { margin-top: 0; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 1; min-width: 120px; }
+/* Botões dentro de .row NÃO herdam o comportamento de formulário
+   (flex:1 + min-width:120px): sem isso, botões como "＋ Novo entregador"
+   esticavam e quebravam o texto, e os botões ao lado dos cartões
+   espremiam a coluna de informações a uma palavra por linha. */
+.row > .btn, .row > a.btn, .row > label.btn { flex: 0 0 auto; min-width: 0; }
 .low { color: #b00020; font-weight: 700; }
 .mono { font-family: ui-monospace, monospace; word-break: break-all; font-size: 13px; }
 .linkbox { background: #f5f5f5; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; word-break: break-all; font-size: 14px; margin: 6px 0; }
@@ -256,6 +261,23 @@ body.dark-store .pill { background: rgba(0,0,0,.38); color: #f5efe8; border: 1px
 .prod-actions { display: flex; gap: 8px; }
 .prod-actions .btn { flex: 0 0 auto; }
 @media (min-width: 900px) { .prod-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ---------- Cartão de lista do painel do dono ---------- */
+/* Mesmo visual do cartão de produto: nome e informações usam a largura
+   toda em cima; os botões ficam numa linha só embaixo. Usado em
+   Entregadores, Clientes, Programadas e na lista do Master — antes
+   usavam .menu-item com os botões ao lado, e a regra .row > *
+   (min-width:120px) espremia o texto a uma palavra por linha no celular. */
+.owner-card { border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: var(--card); margin-bottom: 12px; }
+.owner-card:last-child { margin-bottom: 0; }
+.owner-card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.owner-card-actions .btn { flex: 0 0 auto; }
+
+/* ---------- Tabelas do painel do dono ---------- */
+/* No celular a tabela rola para o lado em vez de espremer as colunas
+   a uma palavra por linha (Estoque, Financeiro, Cupons, Relatórios). */
+.table-wrap { overflow-x: auto; }
+.table-wrap table { min-width: 600px; }
 
 /* ---------- Impressão (QR do link do cliente) ---------- */
 /* #print-area fica escondido na tela: só aparece no papel. A folha do

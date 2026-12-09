@@ -57,12 +57,26 @@ function fallbackCopy(text, done) {
   document.body.removeChild(ta);
 }
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    });
+  } catch (e) {
+    // Falha de rede (serviço gratuito dormindo/acordando, sem internet):
+    // não é erro de autenticação. Marca status 0 para quem chama poder
+    // distinguir de um 401/403 e não apagar um login válido por engano.
+    const err = new Error('Sem conexão com o servidor');
+    err.status = 0;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Erro ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Erro ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 async function apiAuth(path, opts = {}) {
@@ -169,6 +183,7 @@ let appliedCoupon = null; // {code, discountCents} aplicado no checkout
 let myOrdersPhone = localStorage.getItem('gas_phone') || '';
 let ownerTab = 'orders';
 let ownerOrdersTimer = null;
+let ownerOrdersSig = ''; // assinatura dos pedidos p/ detectar mudança e bipar
 let myOrdersTimer = null;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentSlug && myOrdersPhone && $('#my-orders-list')) loadMyOrders();
@@ -353,6 +368,7 @@ async function doOwnerLogin(slug) {
       });
       setToken(data.token);
       forceOwnerLogin = false;
+      ownerOrdersSig = ''; // novo login, nova assinatura de pedidos
       location.hash = `#gestao-${data.business.slug}`;
       route();
     } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
@@ -961,6 +977,46 @@ function openRecurringForm() {
   });
 }
 
+// Espera em ms (usada nas novas tentativas de conferência de login).
+const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- Avisos sonoros (Web Audio API, sem arquivo externo) ----------
+// Mesmo modelo do app da barbearia: quando chega um pedido novo ou um
+// pedido muda de status, o painel do dono toca um bip curto. O navegador
+// só libera áudio depois da primeira interação do usuário com a página
+// — por isso o primeiro bip pode não tocar antes de um toque.
+let somLigado = localStorage.getItem('gasSom') !== 'off';
+let audioCtx = null;
+function ensureAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) { /* sem áudio neste navegador */ }
+}
+document.addEventListener('pointerdown', ensureAudio);
+function beep(times = 2) {
+  if (!somLigado) return;
+  try {
+    ensureAudio(); if (!audioCtx) return;
+    const t0 = audioCtx.currentTime + 0.02;
+    for (let i = 0; i < times; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.connect(g); g.connect(audioCtx.destination);
+      o.type = 'sine'; o.frequency.value = 880;
+      const s = t0 + i * 0.22;
+      g.gain.setValueAtTime(0.0001, s);
+      g.gain.exponentialRampToValueAtTime(0.18, s + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, s + 0.2);
+      o.start(s); o.stop(s + 0.22);
+    }
+  } catch (e) { /* sem áudio neste navegador */ }
+}
+function updateSomBtn() {
+  const b = $('#btnSom'); if (!b) return;
+  b.textContent = somLigado ? '🔔' : '🔇';
+  b.title = somLigado ? 'Som ligado — tocar para silenciar os avisos' : 'Som silenciado — tocar para ativar os avisos';
+}
+
 // ---------- Painel do dono ----------
 async function renderOwner(slug) {
   topnav.innerHTML = '';
@@ -970,14 +1026,49 @@ async function renderOwner(slug) {
     doOwnerLogin(slug);
     return;
   }
+  // Confere o login salvo com o servidor. Só apaga o token quando o
+  // servidor diz que ele é inválido (401/403). Falha de rede ou erro 5xx
+  // (serviço gratuito acordando) NÃO apaga o login: tenta de novo
+  // sozinho algumas vezes e, se não conectar, oferece "Tentar de novo"
+  // mantendo o token salvo.
   let profile;
-  try {
-    profile = await apiAuth('/api/owner/profile');
-  } catch (e) {
-    setToken('');
-    app.innerHTML = ownerLoginForm(slug, 'Sessão expirada — entre de novo.');
-    doOwnerLogin(slug);
-    return;
+  let attempt = 0;
+  while (true) {
+    if (!(location.hash || '').startsWith('#gestao')) return; // saiu da tela
+    try {
+      profile = await apiAuth('/api/owner/profile');
+      break;
+    } catch (e) {
+      if (e.status === 401 || e.status === 403) {
+        setToken('');
+        app.innerHTML = ownerLoginForm(slug, 'Sessão expirada — entre de novo.');
+        doOwnerLogin(slug);
+        return;
+      }
+      attempt += 1;
+      if (attempt >= 3) {
+        app.innerHTML = `
+          <div class="card">
+            <h2>Sem conexão</h2>
+            <div class="alert warn">Não consegui falar com o servidor. Seu login continua salvo — tente de novo em instantes.</div>
+            <button class="btn block" id="btn-retry-profile" style="margin-top:12px">Tentar de novo</button>
+            <p class="muted" style="text-align:center"><button class="btn ghost small" id="btn-retry-other-account">Entrar com outra conta</button></p>
+          </div>`;
+        $('#btn-retry-profile').addEventListener('click', () => renderOwner(slug));
+        $('#btn-retry-other-account').addEventListener('click', () => {
+          setToken('');
+          app.innerHTML = ownerLoginForm(slug, '');
+          doOwnerLogin(slug);
+        });
+        return;
+      }
+      app.innerHTML = `
+        <div class="card">
+          <h2>Entrar como dono</h2>
+          <div class="alert warn">Sem conexão — tentando de novo… (tentativa ${attempt + 1} de 3)</div>
+        </div>`;
+      await waitMs(2000);
+    }
   }
   const biz = profile.business;
   currentSlug = biz.slug;
@@ -990,7 +1081,15 @@ async function renderOwner(slug) {
   ];
   topnav.innerHTML = `<span class="muted">${esc(biz.name)}</span>
     <a class="btn ghost small" href="#pedir-${biz.slug}">Ver página do cliente</a>
+    <button class="btn ghost small" id="btnSom" title="Som ligado — tocar para silenciar os avisos">🔔</button>
     <button class="btn ghost small" id="btn-owner-logout">Sair</button>`;
+  updateSomBtn();
+  $('#btnSom').addEventListener('click', () => {
+    somLigado = !somLigado;
+    localStorage.setItem('gasSom', somLigado ? 'on' : 'off');
+    updateSomBtn();
+    if (somLigado) beep(1);
+  });
   $('#btn-owner-logout').addEventListener('click', async () => {
     await api('/api/businesses/logout', { method: 'POST', headers: { Authorization: `Bearer ${getToken()}` } }).catch(() => {});
     setToken(''); location.hash = '#cadastrar'; route();
@@ -1073,10 +1172,16 @@ function printOrder(o, business) {
 // ---------- Pedidos (dono) ----------
 async function renderOwnerOrders(body, biz) {
   body.innerHTML = '<p class="muted">Carregando pedidos…</p>';
-  const load = async () => {
+  const load = async (opts = {}) => {
     try {
       const data = await apiAuth('/api/owner/orders');
       const orders = data.orders || [];
+      // Bip quando chega pedido novo ou um pedido muda de status (a
+      // atualização automática roda a cada 20 s). Na primeira carga não
+      // toca. Ações do próprio dono passam { silent: true }.
+      const sig = orders.map((o) => `${o.id}:${o.status}:${o.payment_status}`).join('|');
+      if (!opts.silent && ownerOrdersSig && sig !== ownerOrdersSig) beep(2);
+      ownerOrdersSig = sig;
       const drivers = data.drivers || [];
       const byId = Object.fromEntries(drivers.map((d) => [d.id, d]));
       const scheduled = orders.filter((o) => o.scheduled_for && o.status !== 'done' && o.status !== 'cancelled');
@@ -1133,19 +1238,19 @@ async function renderOwnerOrders(body, biz) {
     const st = e.target.closest('[data-order-status]');
     if (st) {
       const [id, status] = st.dataset.orderStatus.split(':');
-      try { await apiAuth(`/api/owner/orders/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }); await load(); }
+      try { await apiAuth(`/api/owner/orders/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }); await load({ silent: true }); }
       catch (err) { toast(err.message); }
       return;
     }
     const mp = e.target.closest('[data-mark-paid]');
     if (mp) {
-      try { await apiAuth(`/api/owner/orders/${mp.dataset.markPaid}/mark-paid`, { method: 'POST', body: JSON.stringify({}) }); toast('Pagamento confirmado!'); await load(); }
+      try { await apiAuth(`/api/owner/orders/${mp.dataset.markPaid}/mark-paid`, { method: 'POST', body: JSON.stringify({}) }); toast('Pagamento confirmado!'); await load({ silent: true }); }
       catch (err) { toast(err.message); }
       return;
     }
     const ok = e.target.closest('[data-receipt-ok]');
     if (ok) {
-      try { await apiAuth(`/api/owner/orders/${ok.dataset.receiptOk}/receipt-review`, { method: 'POST', body: JSON.stringify({ action: 'approve' }) }); toast('Comprovante aprovado — pedido pago!'); await load(); }
+      try { await apiAuth(`/api/owner/orders/${ok.dataset.receiptOk}/receipt-review`, { method: 'POST', body: JSON.stringify({ action: 'approve' }) }); toast('Comprovante aprovado — pedido pago!'); await load({ silent: true }); }
       catch (err) { toast(err.message); }
       return;
     }
@@ -1153,7 +1258,7 @@ async function renderOwnerOrders(body, biz) {
     if (no) {
       const reason = prompt('Motivo da rejeição do comprovante:');
       if (!reason) return;
-      try { await apiAuth(`/api/owner/orders/${no.dataset.receiptNo}/receipt-review`, { method: 'POST', body: JSON.stringify({ action: 'reject', reason }) }); await load(); }
+      try { await apiAuth(`/api/owner/orders/${no.dataset.receiptNo}/receipt-review`, { method: 'POST', body: JSON.stringify({ action: 'reject', reason }) }); await load({ silent: true }); }
       catch (err) { toast(err.message); }
       return;
     }
@@ -1359,7 +1464,7 @@ async function renderOwnerStock(body, biz) {
       </div>
       <p class="muted"><small>A planilha precisa ter as colunas Produto, Cheios e Vazios (opcional: Estoque mínimo). Só atualiza produtos que já existem — nada é apagado nem criado. Você confere a prévia antes de aplicar.</small></p>
       <div id="stock-import-box"></div>
-      <table>
+      <div class="table-wrap"><table>
         <thead><tr><th>Produto</th><th>Cheios</th><th>Vazios</th><th>Mínimo</th><th></th></tr></thead>
         <tbody>
           ${products.map((p) => `<tr>
@@ -1370,7 +1475,7 @@ async function renderOwnerStock(body, biz) {
             <td><button class="btn ghost small" data-count-stock="${p.id}">Contagem</button></td>
           </tr>`).join('')}
         </tbody>
-      </table>
+      </table></div>
     </div>`;
   $('#btn-stock-template').addEventListener('click', async () => {
     try {
@@ -1395,7 +1500,7 @@ async function renderOwnerStock(body, biz) {
         <div class="card" style="margin-top:12px">
           <h3>Prévia da importação</h3>
           <p class="muted">${preview.summary.ok} para aplicar · ${preview.summary.notFound} não encontrados · ${preview.summary.invalid} inválidos. Nada foi gravado ainda.</p>
-          <table>
+          <div class="table-wrap"><table>
             <thead><tr><th>Produto</th><th>Cheios</th><th>Vazios</th><th>Mínimo</th><th>Status</th></tr></thead>
             <tbody>
               ${preview.rows.map((r) => `<tr>
@@ -1406,7 +1511,7 @@ async function renderOwnerStock(body, biz) {
                 <td>${r.status === 'ok' ? '✅ Aplicar' : r.status === 'not_found' ? '⚠️ Não encontrado' : '❌ Inválido'}</td>
               </tr>`).join('')}
             </tbody>
-          </table>
+          </table></div>
           <div class="kbd-row">
             <button class="btn" id="btn-apply-import" ${preview.summary.ok ? '' : 'disabled'}>Aplicar ${preview.summary.ok} ${preview.summary.ok === 1 ? 'produto' : 'produtos'}</button>
             <button class="btn ghost" id="btn-cancel-import">Cancelar</button>
@@ -1463,13 +1568,13 @@ async function renderOwnerDrivers(body, biz) {
     <div class="card">
       <div class="row" style="justify-content:space-between"><h3>Entregadores</h3><button class="btn" id="btn-new-driver">＋ Novo entregador</button></div>
       ${drivers.map((d) => `
-        <div class="menu-item">
-          <div class="info">
+        <div class="owner-card">
+          <div>
             <strong>${esc(d.name)}</strong> ${d.active === false ? '<span class="low">(inativo)</span>' : ''}
             <p class="muted">${esc(d.phone || '')} ${d.vehicle ? `· ${esc(d.vehicle)}` : ''}</p>
             <p class="muted">Entregas concluídas: <strong>${d.deliveries_done || 0}</strong></p>
           </div>
-          <div class="row" style="flex:0 0 auto">
+          <div class="owner-card-actions">
             <button class="btn ghost small" data-edit-driver="${d.id}">Editar</button>
             <button class="btn danger small" data-del-driver="${d.id}">Excluir</button>
           </div>
@@ -1525,13 +1630,13 @@ async function renderOwnerCustomers(body, biz) {
     <div class="card">
       <h3>Clientes (${customers.length})</h3>
       ${customers.map((c) => `
-        <div class="menu-item">
-          <div class="info">
+        <div class="owner-card">
+          <div>
             <strong>${esc(c.name)}</strong> ${c.needs_return ? '<span class="low">· Precisando voltar</span>' : ''}
             <p class="muted">${esc(c.phone)} · ${c.orders} ${c.orders === 1 ? 'pedido' : 'pedidos'} · último há ${c.days_since_last_order === null ? '—' : `${c.days_since_last_order} dias`} · total pago ${fmt(c.total_cents)}</p>
             ${loyalty.active ? `<p class="muted">Selos: ${c.stamps} de ${loyalty.goal} ${c.rewards_earned ? `· prêmios ganhos: ${c.rewards_earned}` : ''}</p>` : ''}
           </div>
-          <div class="row" style="flex:0 0 auto">
+          <div class="owner-card-actions">
             ${c.needs_return ? `<button class="btn small" data-return-reminder="${esc(c.phone)}" data-return-name="${esc(c.name)}">📣 Lembrar cliente</button>` : ''}
             <a class="btn ghost small" href="${waLink(c.phone, `Olá ${c.name}! Aqui é da ${biz.name} — faz tempo que você não pede gás. Precisando de um botijão?`)}" target="_blank" rel="noopener">💬 WhatsApp</a>
           </div>
@@ -1558,7 +1663,7 @@ async function renderOwnerFinance(body, biz) {
       <h3>Financeiro</h3>
       <p>Receitas pagas: <strong style="color:var(--green)">${fmt(income)}</strong> · Despesas pagas: <strong style="color:#b00020">${fmt(expense)}</strong> · Saldo: <strong>${fmt(income - expense)}</strong></p>
       <button class="btn" id="btn-new-entry">＋ Lançamento manual</button>
-      <table style="margin-top:12px">
+      <div class="table-wrap"><table style="margin-top:12px">
         <thead><tr><th>Descrição</th><th>Valor</th><th>Vencimento</th><th>Pago</th><th></th></tr></thead>
         <tbody>
           ${entries.map((e) => `<tr>
@@ -1572,7 +1677,7 @@ async function renderOwnerFinance(body, biz) {
             </td>
           </tr>`).join('') || '<tr><td colspan="5" class="muted">Nenhum lançamento.</td></tr>'}
         </tbody>
-      </table>
+      </table></div>
     </div>`;
   $('#btn-new-entry').addEventListener('click', () => {
     openModal(`
@@ -1634,12 +1739,12 @@ async function renderOwnerPlans(body, biz) {
       <h3>📅 Entregas programadas</h3>
       <p class="muted">Clientes que recebem gás automaticamente de tempos em tempos. "Gerar pedido agora" cria o pedido e avança a próxima data pelo intervalo.</p>
       ${plans.map((p) => `
-        <div class="menu-item">
-          <div class="info">
+        <div class="owner-card">
+          <div>
             <strong>${esc(p.customer_name)}</strong> · ${esc(p.customer_phone)}
             <p class="muted">${p.quantity}× ${esc(p.product_name || '')} (${p.mode === 'completo' ? 'completo' : 'troca'}) · a cada ${p.interval_days} dias · próxima: <strong>${esc(String(p.next_date || '').split('-').reverse().join('/'))}</strong> · ${p.active ? 'Ativa' : 'Pausada'}</p>
           </div>
-          <div class="row" style="flex:0 0 auto">
+          <div class="owner-card-actions">
             <button class="btn small" data-generate-plan="${p.id}">Gerar pedido agora</button>
             <button class="btn ghost small" data-toggle-plan="${p.id}">${p.active ? 'Pausar' : 'Ativar'}</button>
             <button class="btn danger small" data-del-plan="${p.id}">Excluir</button>
@@ -1724,8 +1829,8 @@ async function renderOwnerReports(body, biz) {
           </div>
         </div>
         <div class="card"><h3>Pedidos do período (${r.orders.length})</h3>
-          <table><thead><tr><th>#</th><th>Data</th><th>Cliente</th><th>Tipo</th><th>Status</th><th>Total</th></tr></thead>
-          <tbody>${r.orders.map((o) => `<tr><td>#${o.number}</td><td>${esc(o.date_br)} ${esc(o.time)}</td><td>${esc(o.customer_name)}</td><td>${o.type === 'delivery' ? 'Entrega' : 'Retirada'}</td><td>${esc(STATUS_LABEL[o.status] || o.status)}</td><td>${fmt(o.total_cents)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Sem pedidos no período.</td></tr>'}</tbody></table>
+          <div class="table-wrap"><table><thead><tr><th>#</th><th>Data</th><th>Cliente</th><th>Tipo</th><th>Status</th><th>Total</th></tr></thead>
+          <tbody>${r.orders.map((o) => `<tr><td>#${o.number}</td><td>${esc(o.date_br)} ${esc(o.time)}</td><td>${esc(o.customer_name)}</td><td>${o.type === 'delivery' ? 'Entrega' : 'Retirada'}</td><td>${esc(STATUS_LABEL[o.status] || o.status)}</td><td>${fmt(o.total_cents)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Sem pedidos no período.</td></tr>'}</tbody></table></div>
         </div>`;
     } catch (e) { box.innerHTML = `<div class="alert err">${esc(e.message)}</div>`; }
   };
@@ -1777,7 +1882,7 @@ async function renderOwnerCoupons(body, biz) {
     </div>
     <div class="card">
       <h3>Cupons (${coupons.length})</h3>
-      <table><thead><tr><th>Código</th><th>Desconto</th><th>Mínimo</th><th>Validade</th><th>Usos/cliente</th><th></th></tr></thead>
+      <div class="table-wrap"><table><thead><tr><th>Código</th><th>Desconto</th><th>Mínimo</th><th>Validade</th><th>Usos/cliente</th><th></th></tr></thead>
       <tbody>
         ${coupons.map((c) => `<tr>
           <td><strong>${esc(c.code)}</strong> ${c.active ? '' : '<span class="low">(desativado)</span>'}</td>
@@ -1791,7 +1896,7 @@ async function renderOwnerCoupons(body, biz) {
             <button class="btn danger small" data-cpn-del="${c.id}">Excluir</button>
           </td>
         </tr>`).join('') || '<tr><td colspan="6" class="muted">Nenhum cupom criado ainda.</td></tr>'}
-      </tbody></table>
+      </tbody></table></div>
     </div>`;
   $('#coupon-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2274,14 +2379,37 @@ async function renderOwnerSettings(body, biz) {
 }
 
 // ---------- Master ----------
-async function renderMaster() {
+async function renderMaster(msg = '') {
   document.body.classList.add('dark-store'); // Master também é escuro, como a vitrine
   topnav.innerHTML = '';
-  let status;
-  try { status = await api('/api/master/status'); } catch { status = { setupDone: false }; }
+  // Confere se o Master já foi configurado. Falha de rede (serviço
+  // acordando) não pode ser confundida com "ainda não configurado":
+  // tenta de novo sozinho e, se não conectar, oferece "Tentar de novo".
+  let status = null;
+  let statusAttempt = 0;
+  while (status === null) {
+    if (location.hash !== '#master') return; // saiu da tela
+    try { status = await api('/api/master/status'); }
+    catch (e) {
+      statusAttempt += 1;
+      if (statusAttempt >= 3) break;
+      app.innerHTML = `<div class="card"><h2>Master — Five Tecnologia</h2><div class="alert warn">Sem conexão — tentando de novo… (tentativa ${statusAttempt + 1} de 3)</div></div>`;
+      await waitMs(2000);
+    }
+  }
+  if (status === null) {
+    app.innerHTML = `<div class="card">
+      <h2>Master — Five Tecnologia</h2>
+      <div class="alert warn">Não consegui falar com o servidor. Tente de novo em instantes.</div>
+      <button class="btn block" id="btn-master-status-retry" style="margin-top:12px">Tentar de novo</button>
+    </div>`;
+    $('#btn-master-status-retry').addEventListener('click', () => renderMaster());
+    return;
+  }
   if (!getMasterToken() || forceMasterLogin) {
     app.innerHTML = `<div class="card">
       <h2>Master — Five Tecnologia</h2>
+      ${msg ? `<div class="alert warn">${esc(msg)}</div>` : ''}
       ${status.setupDone
         ? `<form id="master-login-form">
             <label>Senha do Master</label>
@@ -2317,28 +2445,50 @@ async function renderMaster() {
   $('#btn-master-logout').addEventListener('click', () => { setMasterToken(''); location.hash = ''; route(); });
   const load = async () => {
     const body = $('#master-body');
-    try {
-      const data = await apiMaster('/api/master/businesses');
-      const list = data.businesses || [];
-      const pending = list.filter((b) => !b.approved);
-      const active = list.filter((b) => b.approved);
-      const row = (b) => `<div class="menu-item">
-        <div class="info">
-          <strong>${esc(b.name)}</strong> ${!b.approved ? '<span class="status scheduled">Pendente</span>' : ''} ${b.status === 'blocked' ? '<span class="status cancelled">Bloqueada</span>' : ''}
-          <p class="muted">${esc(b.slug)} · ${esc(b.email)} · ${esc(b.whatsapp || '')} · cadastrada em ${esc(String(b.created_at || '').slice(0, 10).split('-').reverse().join('/'))}</p>
-          <p class="muted">${b.orders_count} pedidos · receita paga ${fmt(b.paid_revenue_cents)}</p>
-        </div>
-        <div class="row" style="flex:0 0 auto">
-          ${!b.approved ? `<button class="btn green small" data-approve="${b.id}">Aprovar</button>` : ''}
-          ${b.status === 'blocked' ? `<button class="btn ghost small" data-unblock="${b.id}">Desbloquear</button>` : `<button class="btn ghost small" data-block="${b.id}">Bloquear</button>`}
-          <button class="btn danger small" data-delete-biz="${b.id}">Excluir</button>
-        </div>
-      </div>`;
-      body.innerHTML = `
-        ${pending.length ? `<h3>⏳ Aguardando aprovação (${pending.length})</h3>${pending.map(row).join('')}` : ''}
-        <h3>Revendas (${active.length})</h3>
-        ${active.map(row).join('') || '<p class="muted">Nenhuma revenda aprovada ainda.</p>'}`;
-    } catch (e) { body.innerHTML = `<div class="alert err">${esc(e.message)}</div>`; }
+    // Mesmo tratamento do painel do dono: só apaga o token do Master
+    // quando o servidor diz que ele é inválido (401/403). Falha de rede
+    // ou erro 5xx tenta de novo sozinho e mantém o token salvo.
+    let attempt = 0;
+    while (true) {
+      if (location.hash !== '#master' || !document.contains(body)) return; // saiu da tela
+      try {
+        const data = await apiMaster('/api/master/businesses');
+        const list = data.businesses || [];
+        const pending = list.filter((b) => !b.approved);
+        const active = list.filter((b) => b.approved);
+        const row = (b) => `<div class="owner-card">
+          <div>
+            <strong>${esc(b.name)}</strong> ${!b.approved ? '<span class="status scheduled">Pendente</span>' : ''} ${b.status === 'blocked' ? '<span class="status cancelled">Bloqueada</span>' : ''}
+            <p class="muted">${esc(b.slug)} · ${esc(b.email)} · ${esc(b.whatsapp || '')} · cadastrada em ${esc(String(b.created_at || '').slice(0, 10).split('-').reverse().join('/'))}</p>
+            <p class="muted">${b.orders_count} pedidos · receita paga ${fmt(b.paid_revenue_cents)}</p>
+          </div>
+          <div class="owner-card-actions">
+            ${!b.approved ? `<button class="btn green small" data-approve="${b.id}">Aprovar</button>` : ''}
+            ${b.status === 'blocked' ? `<button class="btn ghost small" data-unblock="${b.id}">Desbloquear</button>` : `<button class="btn ghost small" data-block="${b.id}">Bloquear</button>`}
+            <button class="btn danger small" data-delete-biz="${b.id}">Excluir</button>
+          </div>
+        </div>`;
+        body.innerHTML = `
+          ${pending.length ? `<h3>⏳ Aguardando aprovação (${pending.length})</h3>${pending.map(row).join('')}` : ''}
+          <h3>Revendas (${active.length})</h3>
+          ${active.map(row).join('') || '<p class="muted">Nenhuma revenda aprovada ainda.</p>'}`;
+        return;
+      } catch (e) {
+        if (e.status === 401 || e.status === 403) {
+          setMasterToken('');
+          renderMaster('Sessão expirada — entre de novo.');
+          return;
+        }
+        attempt += 1;
+        if (attempt >= 3) {
+          body.innerHTML = `<div class="alert warn">Sem conexão — não consegui carregar as revendas. Seu login continua salvo.</div><button class="btn" id="btn-master-retry" style="margin-top:12px">Tentar de novo</button>`;
+          $('#btn-master-retry').addEventListener('click', load);
+          return;
+        }
+        body.innerHTML = `<p class="muted">Sem conexão — tentando de novo… (tentativa ${attempt + 1} de 3)</p>`;
+        await waitMs(2000);
+      }
+    }
   };
   await load();
   $('#master-body').addEventListener('click', async (e) => {

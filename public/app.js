@@ -103,10 +103,18 @@ async function uploadPublic(path, file, field) {
 }
 
 function openModal(html) {
-  $('#modal-root').innerHTML = `<div class="modal-backdrop" id="modal-backdrop"><div class="modal">${html}</div></div>`;
+  $('#modal-root').innerHTML = `<div class="modal-backdrop" id="modal-backdrop"><div class="modal"><div class="modal-closebar"><button class="btn ghost small modal-close" id="modal-close" type="button">✕ Fechar</button></div>${html}</div></div>`;
   $('#modal-backdrop').addEventListener('click', (e) => { if (e.target.id === 'modal-backdrop') closeModal(); });
+  $('#modal-close').addEventListener('click', closeModal);
 }
-function closeModal() { $('#modal-root').innerHTML = ''; }
+function closeModal() {
+  $('#modal-root').innerHTML = '';
+  // Fecha também a atualização automática de "Meus pedidos": sem modal
+  // aberto não há lista para atualizar, e a próxima abertura começa
+  // silenciosa (primeira carga não toca o bip).
+  clearInterval(myOrdersTimer); myOrdersTimer = null;
+  myOrdersSig = '';
+}
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
 // Toques rápidos: 5 na logo da revenda → login do dono;
@@ -185,6 +193,7 @@ let ownerTab = 'orders';
 let ownerOrdersTimer = null;
 let ownerOrdersSig = ''; // assinatura dos pedidos p/ detectar mudança e bipar
 let myOrdersTimer = null;
+let myOrdersSig = ''; // assinatura dos pedidos do cliente p/ detectar mudança e bipar
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentSlug && myOrdersPhone && $('#my-orders-list')) loadMyOrders();
 });
@@ -811,14 +820,27 @@ function showOrderSuccess(data) {
 
 // ---------- Meus pedidos ----------
 function openMyOrders() {
+  myOrdersSig = '';
   openModal(`
-    <h3>Meus pedidos</h3>
+    <div class="modal-head">
+      <h3>Meus pedidos</h3>
+      <button class="btn ghost small" id="btnSomCliente" type="button" title="Som ligado — tocar para silenciar os avisos">🔔</button>
+    </div>
     <form id="my-orders-form">
       <label>Seu WhatsApp</label>
       <input name="phone" required minlength="8" maxlength="20" value="${esc(myOrdersPhone)}" placeholder="(22) 99999-9999" inputmode="tel">
       <button class="btn block" type="submit" style="margin-top:10px">Ver meus pedidos</button>
     </form>
-    <div id="my-orders-list"></div>`);
+    <div id="my-orders-list"></div>
+    <button class="btn ghost block" id="btn-my-orders-back" type="button" style="margin-top:12px">← Voltar à loja</button>`);
+  updateSomClienteBtn();
+  $('#btnSomCliente').addEventListener('click', () => {
+    somLigado = !somLigado;
+    localStorage.setItem('gasSom', somLigado ? 'on' : 'off');
+    updateSomClienteBtn();
+    if (somLigado) beep(1);
+  });
+  $('#btn-my-orders-back').addEventListener('click', closeModal);
   $('#my-orders-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     myOrdersPhone = new FormData(e.target).get('phone').trim();
@@ -834,6 +856,12 @@ async function loadMyOrders() {
   try {
     const data = await api(`/api/public/my-orders?slug=${encodeURIComponent(currentSlug)}&phone=${encodeURIComponent(myOrdersPhone)}`);
     const orders = data.orders || [];
+    // Bip quando um pedido muda de status ou de pagamento (a lista já se
+    // atualiza sozinha a cada 20 s). Na primeira carga não toca — igual
+    // ao bip do painel do dono.
+    const sig = orders.map((o) => `${o.id}:${o.status}:${o.payment_status}`).join('|');
+    if (myOrdersSig && sig !== myOrdersSig) beep(5);
+    myOrdersSig = sig;
     const loyalty = data.loyalty || {};
     const plans = data.plans || [];
     list.innerHTML = `
@@ -1013,6 +1041,13 @@ function beep(times = 5) {
 }
 function updateSomBtn() {
   const b = $('#btnSom'); if (!b) return;
+  b.textContent = somLigado ? '🔔' : '🔇';
+  b.title = somLigado ? 'Som ligado — tocar para silenciar os avisos' : 'Som silenciado — tocar para ativar os avisos';
+}
+// Mesmo botão, na tela "Meus pedidos" do cliente (id próprio porque o
+// painel do dono usa #btnSom; a preferência é a mesma, salva por aparelho).
+function updateSomClienteBtn() {
+  const b = $('#btnSomCliente'); if (!b) return;
   b.textContent = somLigado ? '🔔' : '🔇';
   b.title = somLigado ? 'Som ligado — tocar para silenciar os avisos' : 'Som silenciado — tocar para ativar os avisos';
 }

@@ -154,6 +154,14 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: flex-end; justify-content: center; z-index: 50; }
 .modal { background: #fff; width: 100%; max-width: 560px; max-height: 88vh; overflow-y: auto; border-radius: 18px 18px 0 0; padding: 20px; }
 .modal h3 { margin-top: 0; }
+/* Barra de fechar no topo de todo modal (cliente e dono): fica grudada
+   no topo enquanto o conteúdo rola, para o cliente sempre conseguir
+   fechar e voltar à tela sem atualizar a página. No celular o modal é
+   um bottom-sheet e quase não sobra fundo visível para tocar fora. */
+.modal-closebar { position: sticky; top: 0; z-index: 5; display: flex; justify-content: flex-end; margin: -20px -20px 10px; padding: 10px 14px; background: inherit; border-radius: 18px 18px 0 0; }
+/* Cabeçalho de modal com botão ao lado do título (ex.: sino em "Meus pedidos"). */
+.modal-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.modal-head h3 { margin: 0; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 1; min-width: 120px; }
 /* Botões dentro de .row NÃO herdam o comportamento de formulário

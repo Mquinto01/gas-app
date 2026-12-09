@@ -28,6 +28,11 @@ const waLink = (phone, msg) => {
   const d = waDigits(phone).replace(/^0+/, '').replace(/^55/, '');
   return d ? `https://wa.me/55${d}?text=${encodeURIComponent(msg || '')}` : '';
 };
+// Compartilhar sem destinatário fixo: abre o WhatsApp para o dono
+// escolher para quem enviar. waLink('') devolveria '' (href vazio),
+// e o clique recarregava o app sem o #pedir-<slug> — caindo na tela
+// de cadastro. Nunca usar waLink('') para compartilhar.
+const waShareLink = (msg) => `https://wa.me/?text=${encodeURIComponent(msg || '')}`;
 const baseUrl = () => location.href.split('#')[0];
 const clientLink = (slug) => `${baseUrl()}#pedir-${slug}`;
 const ownerLink = (slug) => `${baseUrl()}#gestao-${slug}`;
@@ -160,6 +165,7 @@ let cart = {}; // productId -> {qty, mode: 'troca'|'completo'}
 let pendingMode = {}; // productId -> 'troca'|'completo' escolhido nos chips antes de entrar no carrinho
 let cartType = 'delivery';
 let reorderNotice = '';
+let appliedCoupon = null; // {code, discountCents} aplicado no checkout
 let myOrdersPhone = localStorage.getItem('gas_phone') || '';
 let ownerTab = 'orders';
 let ownerOrdersTimer = null;
@@ -191,7 +197,8 @@ function cartSubtotal() {
   return total;
 }
 const KIND_LABEL = { p13: 'Botijões P13', p45: 'Botijões P45', agua: 'Água mineral', outro: 'Outros produtos' };
-const PAY_LABEL = { pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartão (maquininha)', na_entrega: 'Pagar na entrega' };
+const PAY_LABEL = { pix: 'Pix', pix_qr: 'Pix (QR code)', card_online: 'Cartão online', dinheiro: 'Dinheiro', cartao: 'Cartão (maquininha)', na_entrega: 'Pagar na entrega' };
+const WEEK_DAY_LABEL = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 const STATUS_LABEL = { received: 'Recebido', preparing: 'Em preparo', ready: 'Pronto para retirada', out: 'Saiu para entrega', done: 'Concluído', cancelled: 'Cancelado' };
 const PAY_STATUS_LABEL = { pending: 'Pagamento pendente', receipt_sent: 'Comprovante enviado', paid: 'Pago', rejected: 'Comprovante rejeitado' };
 
@@ -222,6 +229,7 @@ window.addEventListener('hashchange', route);
 // tem campo de link do cliente: o cliente sempre chega pelo link da
 // revenda. A foto do cabeçalho é a entrada oculta do Master (8 toques).
 function renderNeutral() {
+  document.body.classList.add('dark-store'); // página inicial neutra também é escura, como a vitrine
   currentSlug = null; storefront = null;
   topnav.innerHTML = '';
   app.innerHTML = `
@@ -280,7 +288,35 @@ function renderRegister() {
         body: JSON.stringify({ name: fd.get('name'), email: fd.get('email'), password: fd.get('password') }),
       });
       const slug = data.business.slug;
-      location.hash = `#pedir-${slug}`;
+      const ownerUrl = ownerLink(slug);
+      const cLink = clientLink(slug);
+      // Tela de sucesso: os dois links já na mão do dono — o do painel
+      // de gestão e o da página de pedidos — com a explicação da
+      // aprovação. O fluxo não muda: a revenda nasce pendente e o login
+      // só libera depois que o Master aprova.
+      topnav.innerHTML = '';
+      app.innerHTML = `
+        <div class="card">
+          <h2>🎉 Revenda cadastrada!</h2>
+          <div class="alert warn">Sua revenda está <strong>aguardando aprovação</strong>. Depois de aprovada, você entra no painel com o <strong>e-mail e a senha deste cadastro</strong>.</div>
+          <h3>🔑 Seu painel de gestão</h3>
+          <p class="muted">É por aqui que você cadastra produtos, vê pedidos, estoque e financeiro.</p>
+          <div class="linkbox">${esc(ownerUrl)}</div>
+          <div class="kbd-row">
+            <button class="btn" id="btn-copy-owner-link">Copiar link do painel</button>
+            <a class="btn ghost" href="${esc(ownerUrl)}">Entrar no painel</a>
+          </div>
+          <h3 style="margin-top:16px">🔗 Sua página de pedidos</h3>
+          <p class="muted">É este link que os clientes usam para pedir — quem entra por ele só vê os seus produtos.</p>
+          <div class="linkbox">${esc(cLink)}</div>
+          <div class="kbd-row">
+            <button class="btn" id="btn-copy-client-link2">Copiar link da loja</button>
+            <a class="btn ghost" href="${waShareLink(`Peça seu gás na ${data.business.name}! ${cLink}`)}" target="_blank" rel="noopener">Enviar pelo WhatsApp</a>
+          </div>
+          <p style="margin-top:16px"><a class="btn block" href="#pedir-${esc(slug)}">Ver minha página de pedidos</a></p>
+        </div>`;
+      $('#btn-copy-owner-link').addEventListener('click', () => copyText(ownerUrl, 'Link do painel copiado!'));
+      $('#btn-copy-client-link2').addEventListener('click', () => copyText(cLink, 'Link da loja copiado!'));
       toast('Revenda cadastrada! Aguardando aprovação.');
     } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
   });
@@ -347,7 +383,20 @@ async function renderStorefront(slug) {
     return;
   }
   if (data.pending) {
-    app.innerHTML = `<div class="card"><h2>${esc(b.name)}</h2><div class="alert warn">Esta revenda está aguardando aprovação. Fale com a revenda para saber quando o cadastro será liberado.</div></div>`;
+    // Vitrine pendente: além do aviso, o link do painel — o dono
+    // sempre acha a gestão, e o login libera depois da aprovação.
+    const ownerUrl = ownerLink(b.slug);
+    app.innerHTML = `<div class="card"><h2>${esc(b.name)}</h2>
+      <div class="alert warn">Esta revenda está aguardando aprovação. Fale com a revenda para saber quando o cadastro será liberado.</div>
+      <h3>🔑 Você é o dono?</h3>
+      <p class="muted">Entre no painel com o e-mail e a senha do cadastro — o acesso libera depois da aprovação.</p>
+      <div class="linkbox">${esc(ownerUrl)}</div>
+      <div class="kbd-row">
+        <button class="btn" id="btn-copy-pending-owner">Copiar link do painel</button>
+        <a class="btn ghost" href="${esc(ownerUrl)}">Entrar no painel</a>
+      </div>
+    </div>`;
+    $('#btn-copy-pending-owner').addEventListener('click', () => copyText(ownerUrl, 'Link do painel copiado!'));
     return;
   }
   const products = data.products || [];
@@ -359,6 +408,12 @@ async function renderStorefront(slug) {
   const order = ['p13', 'p45', 'agua', 'outro'];
   const heroTitle = b.hero_title || 'Seu gás em casa, sem espera';
   const heroSubtitle = b.hero_subtitle || 'Peça o botijão pelo app e acompanhe a entrega.';
+  const closedNow = b.hours && b.hours.enabled && !b.isOpen;
+  const closedBanner = closedNow ? (() => {
+    const today = (b.hours.days || [])[new Date().getDay()] || {};
+    const when = today.closed ? 'fechada hoje' : `fora do horário (hoje: ${esc(today.open || '08:00')} às ${esc(today.close || '19:00')})`;
+    return `<div class="alert warn">⏰ Estamos ${when} — você pode <strong>agendar o pedido</strong> para outro horário.</div>`;
+  })() : '';
   const logoHtml = b.logo_url
     ? `<img class="logo" src="${esc(b.logo_url)}" alt="Logo">`
     : `<span style="font-size:44px;line-height:1">🔥</span>`;
@@ -367,6 +422,7 @@ async function renderStorefront(slug) {
   $('#btn-my-orders').addEventListener('click', openMyOrders);
   $('#btn-exit-store').addEventListener('click', () => { location.hash = ''; });
   app.innerHTML = `
+    ${closedBanner}
     <div class="hero ${b.hero_url ? 'has-photo' : ''}" ${b.hero_url ? `style="background-image:url('${esc(b.hero_url)}')"` : ''}>
       <div class="hero-inner">
         <h1>${esc(b.name)}</h1>
@@ -516,19 +572,30 @@ function openCheckout() {
   const subtotal = lines.reduce((s, l) => s + l.unit * l.c.qty, 0);
   const fee = cartType === 'delivery' ? Number(b.delivery_fee_cents || 0) : 0;
   const payLabel = cartType === 'delivery' ? 'Pagar na entrega' : 'Pagar na retirada';
+  const closedNow = b.hours && b.hours.enabled && !b.isOpen;
+  // Trocar Entrega/Retirada reabre o checkout: o cupom já aplicado não
+  // pode se perder — guarda o código e revalida contra o subtotal atual
+  // ao fim da montagem (o desconto depende do subtotal, que pode mudar).
+  const prevCoupon = appliedCoupon;
+  appliedCoupon = null;
   openModal(`
     <h3>Finalizar pedido — ${esc(b.name)}</h3>
     ${reorderNotice ? `<div class="alert info">${esc(reorderNotice)}</div>` : ''}
+    ${closedNow ? `<div class="alert warn">⏰ Fora do horário de atendimento — só pedido agendado.</div>` : ''}
     ${lines.map((l) => `<div class="cart-line"><span>${l.c.qty}× ${esc(l.p.name)} (${l.c.mode === 'completo' ? 'completo' : 'troca'})</span><span>${fmt(l.unit * l.c.qty)}</span></div>`).join('')}
     <div class="cart-line"><span>Subtotal</span><span>${fmt(subtotal)}</span></div>
+    <div class="cart-line" id="co-discount-line" style="display:none"><span>Cupom <span id="co-discount-code"></span></span><span id="co-discount-value" style="color:var(--green)"></span></div>
     <div class="cart-line"><span>Taxa de entrega</span><span>${cartType === 'delivery' ? fmt(fee) : '—'}</span></div>
-    <div class="total-line"><span>Total</span><span>${fmt(subtotal + fee)}</span></div>
+    <div class="total-line"><span>Total</span><span id="co-total">${fmt(subtotal + fee)}</span></div>
     <p class="muted"><small>O desconto de fidelidade, se você já completou a cartela, é aplicado automaticamente.</small></p>
     <form id="checkout-form">
       <label>Seu nome</label>
       <input name="customerName" required maxlength="80" placeholder="Seu nome">
       <label>WhatsApp</label>
       <input name="customerPhone" required minlength="8" maxlength="20" placeholder="(22) 99999-9999" inputmode="tel">
+      <label>Cupom de desconto</label>
+      <div class="row"><input id="co-coupon" placeholder="Digite o código do cupom" style="flex:2"><button type="button" class="btn" id="apply-coupon" style="flex:0 0 auto">Aplicar</button></div>
+      <div id="coupon-msg"></div>
       <label>Como quer receber?</label>
       <div class="row">
         <button type="button" class="chip ${cartType === 'delivery' ? 'active' : ''}" id="ct-delivery">🛵 Entrega</button>
@@ -548,10 +615,10 @@ function openCheckout() {
       </div>
       <label>Quando?</label>
       <div class="row">
-        <button type="button" class="chip active" id="sch-now">Para agora</button>
-        <button type="button" class="chip" id="sch-later">Agendar</button>
+        <button type="button" class="chip ${closedNow ? '' : 'active'}" id="sch-now" ${closedNow ? 'disabled' : ''}>Para agora</button>
+        <button type="button" class="chip ${closedNow ? 'active' : ''}" id="sch-later">Agendar</button>
       </div>
-      <div id="sch-fields" class="hidden">
+      <div id="sch-fields" class="${closedNow ? '' : 'hidden'}">
         <div class="row">
           <div><label>Data</label><input name="scheduleDate" type="date"></div>
           <div><label>Hora</label><input name="scheduleTime" type="time"></div>
@@ -560,6 +627,8 @@ function openCheckout() {
       <label>Pagamento</label>
       <select name="paymentMethod">
         <option value="pix">Pix ${b.pix_key ? '' : '(indisponível — revenda sem chave Pix)'}</option>
+        <option value="pix_qr" ${b.pixGateway ? '' : 'disabled'}>Pix com QR code ${b.pixGateway ? '' : '(indisponível — gateway não configurado)'}</option>
+        <option value="card_online" ${b.cardGateway ? '' : 'disabled'}>Cartão online ${b.cardGateway ? '' : '(indisponível — gateway não configurado)'}</option>
         <option value="dinheiro">Dinheiro</option>
         <option value="cartao">Cartão (maquininha)</option>
         <option value="na_entrega">${payLabel}</option>
@@ -567,7 +636,7 @@ function openCheckout() {
       <label>Observações</label>
       <textarea name="notes" maxlength="300" rows="2" placeholder="Ex.: tocar a campainha duas vezes"></textarea>
       <div id="checkout-msg"></div>
-      <button class="btn block" type="submit" style="margin-top:14px">Confirmar pedido · ${fmt(subtotal + fee)}</button>
+      <button class="btn block" id="co-submit" type="submit" style="margin-top:14px">Confirmar pedido · ${fmt(subtotal + fee)}</button>
     </form>`);
   reorderNotice = '';
   const setType = (t) => {
@@ -580,7 +649,7 @@ function openCheckout() {
   const openCheckoutRefresh = () => { closeModal(); openCheckout(); };
   $('#ct-delivery').addEventListener('click', () => setType('delivery'));
   $('#ct-pickup').addEventListener('click', () => setType('pickup'));
-  let scheduled = false;
+  let scheduled = closedNow;
   $('#sch-now').addEventListener('click', () => {
     scheduled = false;
     $('#sch-now').classList.add('active'); $('#sch-later').classList.remove('active');
@@ -591,6 +660,40 @@ function openCheckout() {
     $('#sch-later').classList.add('active'); $('#sch-now').classList.remove('active');
     $('#sch-fields').classList.remove('hidden');
   });
+  const refreshTotals = () => {
+    const disc = appliedCoupon ? appliedCoupon.discountCents : 0;
+    $('#co-total').textContent = fmt(subtotal - disc + fee);
+    $('#co-submit').textContent = `Confirmar pedido · ${fmt(subtotal - disc + fee)}`;
+    if (appliedCoupon) {
+      $('#co-discount-line').style.display = '';
+      $('#co-discount-code').textContent = appliedCoupon.code;
+      $('#co-discount-value').textContent = `− ${fmt(disc)}`;
+    } else {
+      $('#co-discount-line').style.display = 'none';
+    }
+  };
+  const applyCoupon = async (code) => {
+    const msg = $('#coupon-msg');
+    if (!code) { msg.innerHTML = '<div class="alert err">Digite o código do cupom.</div>'; return false; }
+    const phone = document.querySelector('#checkout-form input[name="customerPhone"]').value.trim();
+    try {
+      const data = await api('/api/public/coupons/validate', {
+        method: 'POST',
+        body: JSON.stringify({ slug: currentSlug, code, phone, subtotalCents: subtotal }),
+      });
+      appliedCoupon = { code: data.coupon.code, discountCents: data.discountCents };
+      refreshTotals();
+      msg.innerHTML = `<div class="alert ok">Cupom ${esc(data.coupon.code)} aplicado: − ${fmt(data.discountCents)}. <button type="button" class="btn ghost small" id="remove-coupon">Remover</button></div>`;
+      $('#remove-coupon').addEventListener('click', () => {
+        appliedCoupon = null;
+        $('#co-coupon').value = '';
+        msg.innerHTML = '';
+        refreshTotals();
+      });
+      return true;
+    } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; return false; }
+  };
+  $('#apply-coupon').addEventListener('click', () => applyCoupon($('#co-coupon').value.trim()));
   $('#checkout-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -613,11 +716,13 @@ function openCheckout() {
           notes: fd.get('notes'),
           items,
           paymentMethod: fd.get('paymentMethod'),
+          couponCode: appliedCoupon ? appliedCoupon.code : '',
           scheduleDate: scheduled ? fd.get('scheduleDate') : '',
           scheduleTime: scheduled ? fd.get('scheduleTime') : '',
         }),
       });
       cart = {}; saveCart(currentSlug);
+      appliedCoupon = null;
       myOrdersPhone = String(fd.get('customerPhone')).trim();
       localStorage.setItem('gas_phone', myOrdersPhone);
       closeModal();
@@ -625,6 +730,12 @@ function openCheckout() {
       renderStorefront(currentSlug);
     } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
   });
+  // Cupom aplicado antes de trocar Entrega/Retirada (que reabre o
+  // checkout): restaura, revalidado contra o subtotal atual.
+  if (prevCoupon) {
+    $('#co-coupon').value = prevCoupon.code;
+    applyCoupon(prevCoupon.code);
+  }
 }
 function showOrderSuccess(data) {
   const o = data.order;
@@ -633,6 +744,21 @@ function showOrderSuccess(data) {
     <h3>Pedido #${o.number} recebido! 🎉</h3>
     <p>Total: <strong>${fmt(o.total_cents)}</strong> · ${o.type === 'delivery' ? 'Entrega' : 'Retirada'}${o.scheduled_for ? ` · Agendado` : ''}</p>
     ${data.loyaltyApplied ? `<div class="alert ok">Desconto de fidelidade aplicado neste pedido! 🎁</div>` : ''}
+    ${o.coupon_code ? `<div class="alert ok">Cupom ${esc(o.coupon_code)} aplicado: − ${fmt(o.discount_cents)}.</div>` : ''}
+    ${data.gatewayPix ? `
+      <div class="pix-box">
+        <p><strong>Pague com Pix (QR code)</strong></p>
+        ${data.gatewayPix.qrCodeImage ? `<p style="text-align:center"><img src="${data.gatewayPix.qrCodeImage}" alt="QR code Pix" style="width:200px;height:200px;border-radius:10px"></p>` : ''}
+        ${data.gatewayPix.pixCopyPaste ? `<p class="pix-key">${esc(data.gatewayPix.pixCopyPaste)}</p><button class="btn block" id="btn-copy-gw-pix">Copiar código Pix</button>` : ''}
+        <p>Valor: <strong>${fmt(data.gatewayPix.amount_cents)}</strong></p>
+        <p class="muted"><small>Depois de pagar, o pedido é confirmado automaticamente.</small></p>
+      </div>` : ''}
+    ${data.cardCheckout ? `
+      <div class="pix-box">
+        <p><strong>Pagar com cartão</strong></p>
+        <a class="btn block" href="${esc(data.cardCheckout.checkoutUrl)}" target="_blank" rel="noopener">Abrir pagamento com cartão</a>
+        <p class="muted"><small>Você será levado ao pagamento seguro do provedor.</small></p>
+      </div>` : ''}
     ${pix ? `
       <div class="pix-box">
         <p><strong>Pague com Pix</strong></p>
@@ -651,6 +777,8 @@ function showOrderSuccess(data) {
     <button class="btn block" id="btn-track-order" style="margin-top:12px">Acompanhar meu pedido</button>`);
   const copyBtn = $('#btn-copy-pix');
   if (copyBtn) copyBtn.addEventListener('click', () => copyText(pix.key, 'Chave Pix copiada!'));
+  const copyGwBtn = $('#btn-copy-gw-pix');
+  if (copyGwBtn && data.gatewayPix) copyGwBtn.addEventListener('click', () => copyText(data.gatewayPix.pixCopyPaste, 'Código Pix copiado!'));
   const sendBtn = $('#btn-send-receipt');
   if (sendBtn) sendBtn.addEventListener('click', async () => {
     const file = $('#receipt-file').files[0];
@@ -733,7 +861,7 @@ function orderCard(o, isClient) {
     <p>${items}</p>
     <p class="muted">${o.type === 'delivery' ? '🛵 Entrega' : '🏪 Retirada'} · ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} · <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
     ${o.payment_note ? `<p class="low">Motivo: ${esc(o.payment_note)}</p>` : ''}
-    <p><strong>Total: ${fmt(o.total_cents)}</strong>${o.discount_cents ? ` <small>(desconto ${fmt(o.discount_cents)})</small>` : ''}</p>
+    <p><strong>Total: ${fmt(o.total_cents)}</strong>${o.discount_cents ? ` <small>(desconto${o.coupon_code ? ` cupom ${esc(o.coupon_code)}` : ''} ${fmt(o.discount_cents)})</small>` : ''}</p>
     ${o.payment_status === 'rejected' && o.payment_method === 'pix' ? `
       <label>Anexar comprovante novamente</label>
       <input type="file" id="receipt-file-${o.id}" accept="image/png,image/jpeg,image/webp,application/pdf">
@@ -857,7 +985,8 @@ async function renderOwner(slug) {
   const tabs = [
     ['orders', '📋 Pedidos'], ['products', '🔥 Produtos'], ['stock', '📦 Estoque'],
     ['drivers', '🛵 Entregadores'], ['customers', '👥 Clientes'], ['finance', '💰 Financeiro'],
-    ['plans', '📅 Programadas'], ['share', '🔗 Compartilhar'], ['settings', '⚙️ Ajustes'],
+    ['plans', '📅 Programadas'], ['reports', '📊 Relatórios'], ['coupons', '🎟️ Cupons'],
+    ['integrations', '🔌 Integrações'], ['share', '🔗 Compartilhar'], ['settings', '⚙️ Ajustes'],
   ];
   topnav.innerHTML = `<span class="muted">${esc(biz.name)}</span>
     <a class="btn ghost small" href="#pedir-${biz.slug}">Ver página do cliente</a>
@@ -877,6 +1006,14 @@ async function renderOwner(slug) {
     <div id="owner-body"></div>`;
   $$('.tab').forEach((t) => t.addEventListener('click', () => { ownerTab = t.dataset.tab; renderOwner(biz.slug); }));
   const body = $('#owner-body');
+  // Seção de compartilhamento na tela inicial do painel (aba Pedidos):
+  // o link da loja fica visível logo que o dono entra, sem precisar
+  // procurar em Ajustes. A seção completa continua na aba Compartilhar.
+  if (ownerTab === 'orders') {
+    const shareSlot = document.createElement('div');
+    body.parentNode.insertBefore(shareSlot, body);
+    renderOwnerShareHome(shareSlot, biz);
+  }
   if (ownerTab === 'orders') await renderOwnerOrders(body, biz);
   else if (ownerTab === 'products') await renderOwnerProducts(body, biz);
   else if (ownerTab === 'stock') await renderOwnerStock(body, biz);
@@ -884,8 +1021,53 @@ async function renderOwner(slug) {
   else if (ownerTab === 'customers') await renderOwnerCustomers(body, biz);
   else if (ownerTab === 'finance') await renderOwnerFinance(body, biz);
   else if (ownerTab === 'plans') await renderOwnerPlans(body, biz);
+  else if (ownerTab === 'reports') await renderOwnerReports(body, biz);
+  else if (ownerTab === 'coupons') await renderOwnerCoupons(body, biz);
+  else if (ownerTab === 'integrations') await renderOwnerIntegrations(body, biz);
   else if (ownerTab === 'share') renderOwnerShare(body, biz);
   else if (ownerTab === 'settings') await renderOwnerSettings(body, biz);
+}
+
+// ---------- Impressão do pedido (comanda térmica 72 mm) ----------
+// A comanda é montada num container próprio (#print-area, fora do #app)
+// e impressa com window.print(). O CSS @media print esconde o resto do
+// app e mostra só o pedido. Imprimir não chama a API: não altera o
+// pedido nem o fluxo de status.
+function orderTicketHtml(o, business) {
+  const typeLine = o.type === 'delivery' ? 'Entrega' : 'Retirada';
+  const addressLine = o.type === 'delivery' && o.address_json
+    ? `${o.address_json.street || ''}, ${o.address_json.number || ''}${o.address_json.complement ? ' — ' + o.address_json.complement : ''} — ${o.address_json.neighborhood || ''}${o.address_json.reference ? ` (${o.address_json.reference})` : ''}`
+    : '';
+  const itemsHtml = (o.items || []).map((i) => `
+    <div class="tk-line"><span>${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})</span><span>${fmt(i.line_total_cents)}</span></div>`).join('');
+  return `
+    <div class="ticket">
+      <div class="tk-center tk-title">${esc(business.name)}</div>
+      <div class="tk-center">PEDIDO #${o.number}</div>
+      <div class="tk-sep"></div>
+      <div>${esc(new Date(o.created_at).toLocaleString('pt-BR'))}</div>
+      ${o.scheduled_for ? `<div><b>Agendado para ${esc(new Date(o.scheduled_for).toLocaleString('pt-BR'))}</b></div>` : ''}
+      <div>Cliente: <b>${esc(o.customer_name)}</b></div>
+      <div>WhatsApp: ${esc(o.customer_phone)}</div>
+      <div>Tipo: <b>${esc(typeLine)}</b></div>
+      ${addressLine ? `<div>Endereço: ${esc(addressLine)}</div>` : ''}
+      <div class="tk-sep"></div>
+      ${itemsHtml}
+      <div class="tk-sep"></div>
+      ${o.discount_cents ? `<div class="tk-line"><span>Subtotal</span><span>${fmt(o.subtotal_cents)}</span></div><div class="tk-line"><span>Desconto${o.coupon_code ? ` (cupom ${esc(o.coupon_code)})` : ''}</span><span>− ${fmt(o.discount_cents)}</span></div>` : ''}
+      ${o.delivery_fee_cents ? `<div class="tk-line"><span>Taxa de entrega</span><span>${fmt(o.delivery_fee_cents)}</span></div>` : ''}
+      <div class="tk-line tk-total"><span>TOTAL</span><span>${fmt(o.total_cents)}</span></div>
+      <div>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b> — ${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</div>
+      ${o.notes ? `<div>Obs. do pedido: ${esc(o.notes)}</div>` : ''}
+      <div class="tk-sep"></div>
+      <div class="tk-center tk-small">Impresso em ${esc(new Date().toLocaleString('pt-BR'))}</div>
+    </div>`;
+}
+function printOrder(o, business) {
+  const area = $('#print-area');
+  if (!area) return;
+  area.innerHTML = orderTicketHtml(o, business);
+  window.print();
 }
 
 // ---------- Pedidos (dono) ----------
@@ -916,7 +1098,7 @@ async function renderOwnerOrders(body, biz) {
           <p class="muted">${o.type === 'delivery' ? `🛵 Entrega — ${esc([o.address_json?.street, o.address_json?.number, o.address_json?.neighborhood].filter(Boolean).join(', '))}` : '🏪 Retirada'}</p>
           ${o.notes ? `<p>Obs.: ${esc(o.notes)}</p>` : ''}
           ${o.driver_id && byId[o.driver_id] ? `<p>Entregador: <strong>${esc(byId[o.driver_id].name)}</strong></p>` : ''}
-          <p><strong>Total: ${fmt(o.total_cents)}</strong> · ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} · <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
+          <p><strong>Total: ${fmt(o.total_cents)}</strong>${o.coupon_code ? ` · cupom ${esc(o.coupon_code)}` : ''} · ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} · <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
           ${o.payment_note ? `<p class="low">Motivo da rejeição: ${esc(o.payment_note)}</p>` : ''}
           ${o.receipt_url ? `<p><button class="btn ghost small" data-view-receipt="${o.id}">🧾 Ver comprovante Pix</button></p>` : ''}
           <div class="kbd-row">
@@ -924,6 +1106,8 @@ async function renderOwnerOrders(body, biz) {
             ${o.status !== 'done' && o.status !== 'cancelled' ? `<button class="btn ghost" data-order-status="${o.id}:cancelled">Cancelar</button>` : ''}
             ${o.payment_status !== 'paid' && o.status !== 'cancelled' ? `<button class="btn green" data-mark-paid="${o.id}">Confirmar pagamento</button>` : ''}
             ${o.payment_status === 'receipt_sent' ? `<button class="btn green" data-receipt-ok="${o.id}">Aprovar comprovante</button><button class="btn danger" data-receipt-no="${o.id}">Recusar comprovante</button>` : ''}
+            <button class="btn ghost" data-print-order="${o.id}">🖨️ Imprimir</button>
+            ${o.payment_status !== 'paid' && o.status !== 'cancelled' && (o.payment_method === 'pix' || o.payment_method === 'pix_qr') ? `<button class="btn ghost" data-gateway-pix="${o.id}">💳 Cobrar Pix (QR)</button>` : ''}
           </div>
           <div style="margin-top:8px">
             <label>Entregador</label>
@@ -973,6 +1157,48 @@ async function renderOwnerOrders(body, biz) {
       catch (err) { toast(err.message); }
       return;
     }
+    const pr = e.target.closest('[data-print-order]');
+    if (pr) {
+      try {
+        const data = await apiAuth('/api/owner/orders');
+        const o = (data.orders || []).find((x) => x.id === pr.dataset.printOrder);
+        if (!o) return;
+        printOrder(o, biz);
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const gp = e.target.closest('[data-gateway-pix]');
+    if (gp) {
+      const orderId = gp.dataset.gatewayPix;
+      openModal(`<h3>Cobrar Pix (QR code) — Pedido</h3>
+        <p class="muted">Gera a cobrança no gateway configurado em Integrações (Asaas ou Mercado Pago) e mostra o QR code com copia-e-cola. O Pix manual continua valendo.</p>
+        <label>Provedor</label>
+        <select id="gw-provider">
+          <option value="">Automático (Asaas primeiro)</option>
+          <option value="asaas">Asaas</option>
+          <option value="mercadopago">Mercado Pago</option>
+        </select>
+        <div id="gw-pix-msg"></div>
+        <div id="gw-pix-result"></div>
+        <button class="btn block" id="btn-gen-gw-pix" style="margin-top:12px">Gerar cobrança Pix</button>`);
+      $('#btn-gen-gw-pix').addEventListener('click', async () => {
+        const msg = $('#gw-pix-msg');
+        msg.innerHTML = '<p class="muted">Gerando…</p>';
+        try {
+          const data = await apiAuth('/api/owner/gateway/pix', { method: 'POST', body: JSON.stringify({ orderId, gateway: $('#gw-provider').value }) });
+          $('#gw-pix-result').innerHTML = `
+            <div class="pix-box" style="text-align:center">
+              <p><strong>Pix via ${esc(data.gateway === 'asaas' ? 'Asaas' : 'Mercado Pago')}</strong> — ${fmt(data.amount_cents)}</p>
+              ${data.qrCodeImage ? `<img src="${data.qrCodeImage}" alt="QR code Pix" style="width:200px;height:200px;border-radius:10px">` : ''}
+              ${data.pixCopyPaste ? `<p class="pix-key">${esc(data.pixCopyPaste)}</p><button class="btn block" id="btn-copy-gw-charge">Copiar código Pix</button>` : '<p class="muted">O provedor não devolveu o QR — tente de novo.</p>'}
+            </div>`;
+          const cp = $('#btn-copy-gw-charge');
+          if (cp) cp.addEventListener('click', () => copyText(data.pixCopyPaste, 'Código Pix copiado!'));
+          msg.innerHTML = '';
+        } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+      });
+      return;
+    }
     const vr = e.target.closest('[data-view-receipt]');
     if (vr) {
       try {
@@ -1014,7 +1240,7 @@ async function renderOwnerProducts(body, biz) {
   body.innerHTML = `
     <div class="card">
       <div class="row" style="justify-content:space-between"><h3>Produtos</h3><button class="btn" id="btn-new-product">＋ Novo produto</button></div>
-      <p class="muted">Preço da troca (cliente devolve o vazio) e preço completo (vasilhame novo). Ajuste as quantidades na aba Estoque.</p>
+      <p class="muted">Preço da troca (cliente devolve o vazio) e preço completo (vasilhame novo). Os produtos P13, P45 e água já vêm cadastrados — ative só os que você vende. Ajuste as quantidades na aba Estoque.</p>
       <div class="prod-grid">
       ${products.map((p) => `
         <div class="prod-card">
@@ -1027,6 +1253,7 @@ async function renderOwnerProducts(body, biz) {
           </div>
           <p class="muted prod-stock">Cheios: <strong>${Number(p.stock_full || 0)}</strong> · Vazios: <strong>${Number(p.stock_empty || 0)}</strong> ${Number(p.stock_full || 0) <= Number(p.min_stock || 0) && Number(p.min_stock || 0) > 0 ? '<span class="low">— estoque baixo!</span>' : ''}</p>
           <div class="prod-actions">
+            <button class="btn ${p.available === false ? 'green' : 'ghost'} small" data-toggle-product="${p.id}">${p.available === false ? 'Ativar' : 'Desativar'}</button>
             <button class="btn ghost small" data-edit-product="${p.id}">Editar</button>
             <button class="btn danger small" data-del-product="${p.id}">Excluir</button>
           </div>
@@ -1035,6 +1262,17 @@ async function renderOwnerProducts(body, biz) {
     </div>`;
   $('#btn-new-product').addEventListener('click', () => openProductForm(null, () => renderOwnerProducts(body, biz)));
   body.addEventListener('click', async (e) => {
+    const tg = e.target.closest('[data-toggle-product]');
+    if (tg) {
+      const prod = products.find((p) => p.id === tg.dataset.toggleProduct);
+      if (!prod) return;
+      try {
+        await apiAuth(`/api/owner/products/${prod.id}`, { method: 'PUT', body: JSON.stringify({ available: prod.available === false }) });
+        toast(prod.available === false ? 'Produto ativado — já aparece na loja!' : 'Produto desativado.');
+        renderOwnerProducts(body, biz);
+      } catch (err) { toast(err.message); }
+      return;
+    }
     const ed = e.target.closest('[data-edit-product]');
     if (ed) { openProductForm(products.find((p) => p.id === ed.dataset.editProduct), () => renderOwnerProducts(body, biz)); return; }
     const del = e.target.closest('[data-del-product]');
@@ -1115,6 +1353,12 @@ async function renderOwnerStock(body, biz) {
     <div class="card">
       <h3>📦 Estoque de botijões</h3>
       <p class="muted">Cheios = botijões prontos para vender. Vazios = vasilhames vazios que voltaram dos clientes. Na entrega, o cheio sai e o vazio volta sozinho (só na troca).</p>
+      <div class="kbd-row">
+        <button class="btn ghost" id="btn-stock-template">⬇️ Baixar modelo (.xlsx)</button>
+        <label class="btn" style="text-align:center">📥 Importar planilha<input type="file" id="stock-import-file" accept=".xlsx,.xls,.csv" style="display:none"></label>
+      </div>
+      <p class="muted"><small>A planilha precisa ter as colunas Produto, Cheios e Vazios (opcional: Estoque mínimo). Só atualiza produtos que já existem — nada é apagado nem criado. Você confere a prévia antes de aplicar.</small></p>
+      <div id="stock-import-box"></div>
       <table>
         <thead><tr><th>Produto</th><th>Cheios</th><th>Vazios</th><th>Mínimo</th><th></th></tr></thead>
         <tbody>
@@ -1128,6 +1372,58 @@ async function renderOwnerStock(body, biz) {
         </tbody>
       </table>
     </div>`;
+  $('#btn-stock-template').addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/owner/stock/template', { headers: { Authorization: `Bearer ${getToken()}` } });
+      if (!res.ok) throw new Error('Não consegui baixar o modelo.');
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'modelo-estoque.xlsx';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (err) { toast(err.message); }
+  });
+  $('#stock-import-file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const box = $('#stock-import-box');
+    box.innerHTML = '<p class="muted">Lendo planilha…</p>';
+    try {
+      const preview = await uploadAuth('/api/owner/stock/import/preview', file, 'file');
+      box.innerHTML = `
+        <div class="card" style="margin-top:12px">
+          <h3>Prévia da importação</h3>
+          <p class="muted">${preview.summary.ok} para aplicar · ${preview.summary.notFound} não encontrados · ${preview.summary.invalid} inválidos. Nada foi gravado ainda.</p>
+          <table>
+            <thead><tr><th>Produto</th><th>Cheios</th><th>Vazios</th><th>Mínimo</th><th>Status</th></tr></thead>
+            <tbody>
+              ${preview.rows.map((r) => `<tr>
+                <td><strong>${esc(r.name)}</strong>${r.message ? `<br><small class="muted">${esc(r.message)}</small>` : ''}</td>
+                <td>${r.stockFull === null || r.stockFull === undefined ? '—' : `${r.currentFull ?? ''} → <strong>${r.stockFull}</strong>`}</td>
+                <td>${r.stockEmpty === null || r.stockEmpty === undefined ? '—' : `${r.currentEmpty ?? ''} → <strong>${r.stockEmpty}</strong>`}</td>
+                <td>${r.minStock === null || r.minStock === undefined ? '—' : `${r.currentMin ?? ''} → <strong>${r.minStock}</strong>`}</td>
+                <td>${r.status === 'ok' ? '✅ Aplicar' : r.status === 'not_found' ? '⚠️ Não encontrado' : '❌ Inválido'}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+          <div class="kbd-row">
+            <button class="btn" id="btn-apply-import" ${preview.summary.ok ? '' : 'disabled'}>Aplicar ${preview.summary.ok} ${preview.summary.ok === 1 ? 'produto' : 'produtos'}</button>
+            <button class="btn ghost" id="btn-cancel-import">Cancelar</button>
+          </div>
+        </div>`;
+      $('#btn-cancel-import').addEventListener('click', () => { box.innerHTML = ''; });
+      $('#btn-apply-import').addEventListener('click', async () => {
+        const rows = preview.rows.filter((r) => r.status === 'ok').map((r) => ({ itemId: r.itemId, stockFull: r.stockFull, stockEmpty: r.stockEmpty, minStock: r.minStock }));
+        try {
+          const data = await apiAuth('/api/owner/stock/import/apply', { method: 'POST', body: JSON.stringify({ rows }) });
+          toast(`Estoque atualizado: ${data.applied} ${data.applied === 1 ? 'produto' : 'produtos'}.`);
+          renderOwnerStock(body, biz);
+        } catch (err) { toast(err.message); }
+      });
+    } catch (err) { box.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+    e.target.value = '';
+  });
   body.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-count-stock]');
     if (!btn) return;
@@ -1235,9 +1531,20 @@ async function renderOwnerCustomers(body, biz) {
             <p class="muted">${esc(c.phone)} · ${c.orders} ${c.orders === 1 ? 'pedido' : 'pedidos'} · último há ${c.days_since_last_order === null ? '—' : `${c.days_since_last_order} dias`} · total pago ${fmt(c.total_cents)}</p>
             ${loyalty.active ? `<p class="muted">Selos: ${c.stamps} de ${loyalty.goal} ${c.rewards_earned ? `· prêmios ganhos: ${c.rewards_earned}` : ''}</p>` : ''}
           </div>
-          <a class="btn ghost small" href="${waLink(c.phone, `Olá ${c.name}! Aqui é da ${biz.name} — faz tempo que você não pede gás. Precisando de um botijão?`)}" target="_blank" rel="noopener">💬 WhatsApp</a>
+          <div class="row" style="flex:0 0 auto">
+            ${c.needs_return ? `<button class="btn small" data-return-reminder="${esc(c.phone)}" data-return-name="${esc(c.name)}">📣 Lembrar cliente</button>` : ''}
+            <a class="btn ghost small" href="${waLink(c.phone, `Olá ${c.name}! Aqui é da ${biz.name} — faz tempo que você não pede gás. Precisando de um botijão?`)}" target="_blank" rel="noopener">💬 WhatsApp</a>
+          </div>
         </div>`).join('') || '<p class="muted">Nenhum cliente ainda.</p>'}
     </div>`;
+  body.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-return-reminder]');
+    if (!btn) return;
+    try {
+      await apiAuth('/api/owner/customers/return-reminder', { method: 'POST', body: JSON.stringify({ phone: btn.dataset.returnReminder, name: btn.dataset.returnName }) });
+      toast('Lembrete enviado no WhatsApp!');
+    } catch (err) { toast(err.message); }
+  });
 }
 
 // ---------- Financeiro (dono) ----------
@@ -1362,10 +1669,373 @@ async function renderOwnerPlans(body, biz) {
   });
 }
 
-// ---------- Compartilhar (dono): link do cliente + QR code ----------
+// ---------- Relatórios (dono) ----------
+function reportDefaultRange() {
+  const to = new Date().toISOString().slice(0, 10);
+  const from = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+  return { from, to };
+}
+async function renderOwnerReports(body, biz) {
+  const def = reportDefaultRange();
+  body.innerHTML = `
+    <div class="card">
+      <h3>📊 Relatórios</h3>
+      <p class="muted">Pedidos cancelados <strong>não entram</strong> nas vendas nem no ticket médio. Os valores são líquidos (já com o desconto do cupom — o mesmo valor que entra no Financeiro).</p>
+      <div class="row">
+        <div><label>De</label><input type="date" id="rep-from" value="${def.from}"></div>
+        <div><label>Até</label><input type="date" id="rep-to" value="${def.to}"></div>
+        <div><label>Cliente inativo há (dias)</label><input type="number" id="rep-inactive" min="1" max="365" value="30"></div>
+        <div style="flex:0 0 auto;align-self:flex-end"><button class="btn" id="rep-run">Gerar relatório</button></div>
+      </div>
+      <div class="kbd-row">
+        <button class="btn ghost" id="rep-csv-orders">⬇️ Pedidos (CSV)</button>
+        <button class="btn ghost" id="rep-csv-top">⬇️ Mais vendidos (CSV)</button>
+        <button class="btn ghost" id="rep-csv-drivers">⬇️ Entregadores (CSV)</button>
+        <button class="btn ghost" id="rep-csv-inactive">⬇️ Clientes inativos (CSV)</button>
+      </div>
+    </div>
+    <div id="report-results"><p class="muted">Carregando…</p></div>`;
+  const query = () => {
+    const from = $('#rep-from').value, to = $('#rep-to').value, inactiveDays = $('#rep-inactive').value;
+    return { qs: `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&inactiveDays=${encodeURIComponent(inactiveDays)}` };
+  };
+  const load = async () => {
+    const box = $('#report-results');
+    try {
+      const r = await apiAuth(`/api/owner/reports?${query().qs}`);
+      const s = r.summary;
+      box.innerHTML = `
+        <div class="grid two">
+          <div class="card"><h3>Resumo do período</h3>
+            <p>Pedidos: <strong>${s.orders_count}</strong> · Cancelados: <strong>${s.cancelled_count}</strong></p>
+            <p>Vendas: <strong>${fmt(s.total_cents)}</strong> · Já pago: <strong>${fmt(s.paid_cents)}</strong></p>
+            <p>Ticket médio: <strong>${fmt(s.avg_ticket_cents)}</strong></p>
+            <p>Descontos (cupons/fidelidade): <strong>${fmt(s.discount_cents)}</strong> · Taxas de entrega: <strong>${fmt(s.delivery_fee_cents)}</strong></p>
+            <p>Entrega: <strong>${s.by_type.delivery || 0}</strong> · Retirada: <strong>${s.by_type.pickup || 0}</strong></p>
+          </div>
+          <div class="card"><h3>Mais vendidos</h3>
+            ${r.top_items.slice(0, 8).map((t) => `<div class="cart-line"><span>${esc(t.name)}</span><span>${t.quantity}× · ${fmt(t.total_cents)}</span></div>`).join('') || '<p class="muted">Sem vendas no período.</p>'}
+          </div>
+          <div class="card"><h3>Por entregador</h3>
+            ${r.by_driver.map((d) => `<div class="cart-line"><span>${esc(d.name)}</span><span>${d.orders} pedidos · ${d.done} concluídos · ${fmt(d.total_cents)}</span></div>`).join('') || '<p class="muted">Nenhum pedido com entregador no período.</p>'}
+          </div>
+          <div class="card"><h3>Clientes inativos (${r.inactive_customers.length})</h3>
+            ${r.inactive_customers.slice(0, 10).map((c) => `<div class="cart-line"><span>${esc(c.name)} · ${esc(c.phone)}</span><span>${c.days_since_last_order} dias sem pedir</span></div>`).join('') || '<p class="muted">Nenhum cliente inativo.</p>'}
+          </div>
+        </div>
+        <div class="card"><h3>Pedidos do período (${r.orders.length})</h3>
+          <table><thead><tr><th>#</th><th>Data</th><th>Cliente</th><th>Tipo</th><th>Status</th><th>Total</th></tr></thead>
+          <tbody>${r.orders.map((o) => `<tr><td>#${o.number}</td><td>${esc(o.date_br)} ${esc(o.time)}</td><td>${esc(o.customer_name)}</td><td>${o.type === 'delivery' ? 'Entrega' : 'Retirada'}</td><td>${esc(STATUS_LABEL[o.status] || o.status)}</td><td>${fmt(o.total_cents)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Sem pedidos no período.</td></tr>'}</tbody></table>
+        </div>`;
+    } catch (e) { box.innerHTML = `<div class="alert err">${esc(e.message)}</div>`; }
+  };
+  const downloadCsv = async (type, filename) => {
+    try {
+      const res = await fetch(`/api/owner/reports/export.csv?${query().qs}&type=${type}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+      if (!res.ok) throw new Error('Não consegui exportar.');
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) { toast(e.message); }
+  };
+  $('#rep-run').addEventListener('click', load);
+  $('#rep-csv-orders').addEventListener('click', () => downloadCsv('orders', 'relatorio-pedidos.csv'));
+  $('#rep-csv-top').addEventListener('click', () => downloadCsv('top_items', 'relatorio-mais-vendidos.csv'));
+  $('#rep-csv-drivers').addEventListener('click', () => downloadCsv('drivers', 'relatorio-entregadores.csv'));
+  $('#rep-csv-inactive').addEventListener('click', () => downloadCsv('inactive', 'relatorio-clientes-inativos.csv'));
+  await load();
+}
+
+// ---------- Cupons (dono) ----------
+async function renderOwnerCoupons(body, biz) {
+  const data = await apiAuth('/api/owner/coupons');
+  const coupons = data.coupons || [];
+  body.innerHTML = `
+    <div class="card">
+      <h3>🎟️ Cupons de desconto</h3>
+      <p class="muted">O cliente digita o código no checkout. O desconto vale sobre os produtos, nunca sobre a taxa de entrega.</p>
+      <form id="coupon-form">
+        <div class="row">
+          <div><label>Código</label><input name="code" required maxlength="30" placeholder="Ex.: BEMVINDO10" style="text-transform:uppercase"></div>
+          <div><label>Tipo</label><select name="discountType"><option value="percent">Percentual (%)</option><option value="fixed">Valor fixo (R$)</option></select></div>
+        </div>
+        <div class="row">
+          <div><label>Percentual (1–100)</label><input name="percent" type="number" min="1" max="100" value="10"></div>
+          <div><label>Valor fixo (R$)</label><input name="valueReais" type="number" step="0.01" min="0" value=""></div>
+        </div>
+        <div class="row">
+          <div><label>Pedido mínimo (R$)</label><input name="minOrderReais" type="number" step="0.01" min="0" value="0"></div>
+          <div><label>Validade</label><input name="validUntil" type="date"></div>
+          <div><label>Usos por cliente (0 = ilimitado)</label><input name="maxUsesPerCustomer" type="number" min="0" value="0"></div>
+        </div>
+        <div id="coupon-msg"></div>
+        <button class="btn" type="submit" style="margin-top:12px">Criar cupom</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Cupons (${coupons.length})</h3>
+      <table><thead><tr><th>Código</th><th>Desconto</th><th>Mínimo</th><th>Validade</th><th>Usos/cliente</th><th></th></tr></thead>
+      <tbody>
+        ${coupons.map((c) => `<tr>
+          <td><strong>${esc(c.code)}</strong> ${c.active ? '' : '<span class="low">(desativado)</span>'}</td>
+          <td>${c.discount_type === 'percent' ? `${c.percent}%` : fmt(c.value_cents)}</td>
+          <td>${c.min_order_cents ? fmt(c.min_order_cents) : '—'}</td>
+          <td>${c.valid_until ? esc(String(c.valid_until).split('-').reverse().join('/')) : '—'}</td>
+          <td>${c.max_uses_per_customer || '∞'}</td>
+          <td>
+            <button class="btn ghost small" data-cpn-toggle="${c.id}" data-active="${c.active ? '1' : '0'}">${c.active ? 'Desativar' : 'Ativar'}</button>
+            <button class="btn ghost small" data-cpn-edit="${c.id}">Editar</button>
+            <button class="btn danger small" data-cpn-del="${c.id}">Excluir</button>
+          </td>
+        </tr>`).join('') || '<tr><td colspan="6" class="muted">Nenhum cupom criado ainda.</td></tr>'}
+      </tbody></table>
+    </div>`;
+  $('#coupon-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await apiAuth('/api/owner/coupons', { method: 'POST', body: JSON.stringify({
+        code: fd.get('code'), discountType: fd.get('discountType'),
+        percent: fd.get('percent'), valueCents: Math.round(parseFloat(fd.get('valueReais') || '0') * 100),
+        minOrderCents: Math.round(parseFloat(fd.get('minOrderReais') || '0') * 100),
+        validUntil: fd.get('validUntil'), maxUsesPerCustomer: fd.get('maxUsesPerCustomer'),
+      }) });
+      toast('Cupom criado!');
+      renderOwnerCoupons(body, biz);
+    } catch (err) { $('#coupon-msg').innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+  });
+  body.addEventListener('click', async (e) => {
+    const tg = e.target.closest('[data-cpn-toggle]');
+    if (tg) {
+      try { await apiAuth(`/api/owner/coupons/${tg.dataset.cpnToggle}`, { method: 'PUT', body: JSON.stringify({ active: tg.dataset.active !== '1' }) }); renderOwnerCoupons(body, biz); }
+      catch (err) { toast(err.message); }
+      return;
+    }
+    const del = e.target.closest('[data-cpn-del]');
+    if (del) {
+      if (!confirm('Excluir este cupom? Pedidos já feitos com ele não mudam.')) return;
+      try { await apiAuth(`/api/owner/coupons/${del.dataset.cpnDel}`, { method: 'DELETE' }); renderOwnerCoupons(body, biz); }
+      catch (err) { toast(err.message); }
+      return;
+    }
+    const ed = e.target.closest('[data-cpn-edit]');
+    if (ed) {
+      const c = coupons.find((x) => x.id === ed.dataset.cpnEdit);
+      if (!c) return;
+      openModal(`<h3>Editar cupom ${esc(c.code)}</h3>
+        <form id="coupon-edit-form">
+          <div class="row">
+            <div><label>Tipo</label><select name="discountType">
+              <option value="percent" ${c.discount_type === 'percent' ? 'selected' : ''}>Percentual (%)</option>
+              <option value="fixed" ${c.discount_type === 'fixed' ? 'selected' : ''}>Valor fixo (R$)</option>
+            </select></div>
+            <div><label>Percentual</label><input name="percent" type="number" min="1" max="100" value="${c.percent || 10}"></div>
+            <div><label>Valor fixo (R$)</label><input name="valueReais" type="number" step="0.01" min="0" value="${(Number(c.value_cents) / 100).toFixed(2)}"></div>
+          </div>
+          <div class="row">
+            <div><label>Pedido mínimo (R$)</label><input name="minOrderReais" type="number" step="0.01" min="0" value="${(Number(c.min_order_cents) / 100).toFixed(2)}"></div>
+            <div><label>Validade</label><input name="validUntil" type="date" value="${esc(c.valid_until || '')}"></div>
+            <div><label>Usos por cliente</label><input name="maxUsesPerCustomer" type="number" min="0" value="${c.max_uses_per_customer || 0}"></div>
+          </div>
+          <label><input type="checkbox" name="active" ${c.active ? 'checked' : ''} style="width:auto"> Ativo</label>
+          <div id="coupon-edit-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar</button>
+        </form>`);
+      $('#coupon-edit-form').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        try {
+          await apiAuth(`/api/owner/coupons/${c.id}`, { method: 'PUT', body: JSON.stringify({
+            code: c.code, discountType: fd.get('discountType'),
+            percent: fd.get('percent'), valueCents: Math.round(parseFloat(fd.get('valueReais') || '0') * 100),
+            minOrderCents: Math.round(parseFloat(fd.get('minOrderReais') || '0') * 100),
+            validUntil: fd.get('validUntil'), maxUsesPerCustomer: fd.get('maxUsesPerCustomer'),
+            active: fd.get('active') === 'on',
+          }) });
+          closeModal(); renderOwnerCoupons(body, biz);
+        } catch (err) { $('#coupon-edit-msg').innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+      });
+    }
+  });
+}
+
+// ---------- Integrações (dono) ----------
+async function renderOwnerIntegrations(body, biz) {
+  const { integrations: it } = await apiAuth('/api/owner/integrations');
+  const waToggle = (key, label) => `<label><input type="checkbox" name="${key}" ${it[key] !== false ? 'checked' : ''} style="width:auto"> ${label}</label>`;
+  body.innerHTML = `
+    <div class="panels-grid">
+      <div class="card">
+        <h3>WhatsApp automático</h3>
+        <p class="muted">Sem provedor configurado, nada é enviado automaticamente — os botões manuais de WhatsApp continuam funcionando. Com provedor, cada aviso sai uma única vez por pedido.</p>
+        <form id="wa-form">
+          <label>Provedor</label>
+          <select name="provider">
+            <option value="none" ${it.wa_provider === 'none' || !it.wa_provider ? 'selected' : ''}>Nenhum</option>
+            <option value="evolution" ${it.wa_provider === 'evolution' ? 'selected' : ''}>Evolution API</option>
+            <option value="zapi" ${it.wa_provider === 'zapi' ? 'selected' : ''}>Z-API</option>
+            <option value="meta" ${it.wa_provider === 'meta' ? 'selected' : ''}>Meta Cloud API</option>
+          </select>
+          <label>URL base (Evolution)</label><input name="wa_base_url" value="${esc(it.wa_base_url || '')}" placeholder="https://sua-evolution...">
+          <label>Instância (Evolution/Z-API)</label><input name="wa_instance" value="${esc(it.wa_instance || '')}">
+          <label>ID do número (Meta Cloud API)</label><input name="wa_phone_id" value="${esc(it.wa_phone_id || '')}">
+          <label>Chave/token ${it.wa_secret_masked ? `(salva: ${esc(it.wa_secret_masked)} — em branco mantém)` : ''}</label>
+          ${pwField('wa_secret', 'placeholder="API key / token"')}
+          <p class="muted">Avisos automáticos:</p>
+          ${waToggle('wa_notify_received', 'Confirmação de pedido recebido')}
+          ${waToggle('wa_notify_preparing', 'Pedido em preparo')}
+          ${waToggle('wa_notify_ready', 'Pedido pronto para retirada')}
+          ${waToggle('wa_notify_out', 'Pedido saiu para entrega')}
+          ${waToggle('wa_notify_done', 'Pedido concluído')}
+          ${waToggle('wa_notify_return', 'Lembrete de retorno (20+ dias sem pedir)')}
+          <div id="wa-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar WhatsApp</button>
+        </form>
+        <div class="row" style="margin-top:10px">
+          <input id="wa-test-to" placeholder="Número p/ teste (com DDD)" value="${esc(biz.whatsapp || '')}" style="flex:2">
+          <button class="btn ghost" id="btn-wa-test" style="flex:0 0 auto">Enviar teste</button>
+        </div>
+        <div id="wa-test-msg"></div>
+      </div>
+      <div class="card">
+        <h3>Asaas (Pix e cartão)</h3>
+        <p class="muted">Com o Asaas ativo, o cliente paga o Pix pelo QR code do Asaas e o cartão pelo checkout — e o pagamento é confirmado sozinho. O Pix manual continua como opção.</p>
+        <form id="asaas-form">
+          <label><input type="checkbox" name="asaas_enabled" ${it.asaas_enabled ? 'checked' : ''} style="width:auto"> Asaas ativo</label>
+          <label>Ambiente</label>
+          <select name="asaas_env">
+            <option value="sandbox" ${it.asaas_env !== 'producao' ? 'selected' : ''}>Sandbox (testes)</option>
+            <option value="producao" ${it.asaas_env === 'producao' ? 'selected' : ''}>Produção</option>
+          </select>
+          <label>Chave da API ${it.asaas_api_key_masked ? `(salva: ${esc(it.asaas_api_key_masked)} — em branco mantém)` : ''}</label>
+          ${pwField('asaas_api_key', 'placeholder="Cole a chave da API do Asaas"')}
+          <div id="asaas-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar Asaas</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Mercado Pago (Pix e cartão)</h3>
+        <p class="muted">Com o Mercado Pago ativo, o cliente paga o Pix pelo QR code e o cartão pelo checkout — e o pagamento é confirmado sozinho.</p>
+        <form id="mp-form">
+          <label><input type="checkbox" name="mp_enabled" ${it.mp_enabled ? 'checked' : ''} style="width:auto"> Mercado Pago ativo</label>
+          <label>Access token ${it.mp_access_token_masked ? `(salvo: ${esc(it.mp_access_token_masked)} — em branco mantém)` : ''}</label>
+          ${pwField('mp_access_token', 'placeholder="Cole o access token"')}
+          <div id="mp-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar Mercado Pago</button>
+        </form>
+      </div>
+    </div>`;
+  const save = async (patch, msgEl) => {
+    try {
+      const data = await apiAuth('/api/owner/integrations', { method: 'POST', body: JSON.stringify(patch) });
+      $(msgEl).innerHTML = '<div class="alert ok">Salvo!</div>';
+      return data.integrations;
+    } catch (err) { $(msgEl).innerHTML = `<div class="alert err">${esc(err.message)}</div>`; return null; }
+  };
+  $('#wa-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await save({
+      wa_provider: fd.get('provider'), wa_base_url: fd.get('wa_base_url'),
+      wa_instance: fd.get('wa_instance'), wa_phone_id: fd.get('wa_phone_id'),
+      wa_secret: fd.get('wa_secret'),
+      wa_notify_received: fd.get('wa_notify_received') === 'on',
+      wa_notify_preparing: fd.get('wa_notify_preparing') === 'on',
+      wa_notify_ready: fd.get('wa_notify_ready') === 'on',
+      wa_notify_out: fd.get('wa_notify_out') === 'on',
+      wa_notify_done: fd.get('wa_notify_done') === 'on',
+      wa_notify_return: fd.get('wa_notify_return') === 'on',
+    }, '#wa-msg');
+  });
+  $('#btn-wa-test').addEventListener('click', async () => {
+    const msg = $('#wa-test-msg');
+    msg.innerHTML = '<p class="muted">Enviando…</p>';
+    try {
+      await apiAuth('/api/owner/whatsapp-test', { method: 'POST', body: JSON.stringify({ to: $('#wa-test-to').value }) });
+      msg.innerHTML = '<div class="alert ok">Mensagem de teste enviada. Confira no WhatsApp.</div>';
+    } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+  });
+  $('#asaas-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await save({ asaas_enabled: fd.get('asaas_enabled') === 'on', asaas_env: fd.get('asaas_env'), asaas_api_key: fd.get('asaas_api_key') }, '#asaas-msg');
+  });
+  $('#mp-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await save({ mp_enabled: fd.get('mp_enabled') === 'on', mp_access_token: fd.get('mp_access_token') }, '#mp-msg');
+  });
+}
+
+// ---------- Compartilhar: QR + link (tela inicial e aba Compartilhar) ----------
 // O QR é gerado NO NAVEGADOR pela biblioteca embutida (vendor/qrcode),
 // sem nenhum serviço externo: o cliente aponta a câmera e cai direto
 // na página de pedidos DESTA revenda (o link usa o slug da sessão).
+// Quem entra por esse link só vê os produtos desta revenda.
+function makeQrDataUrl(link) {
+  if (typeof qrcode !== 'function') throw new Error('Biblioteca de QR não carregou.');
+  const qr = qrcode(0, 'M');
+  qr.addData(link);
+  qr.make();
+  return qr.createDataURL(8, 4);
+}
+function qrPrintSheetHtml(biz, link, qrDataUrl) {
+  return `<div class="qr-sheet">
+      <p style="font-size:48px;margin:0">🔥</p>
+      <h1>${esc(biz.name)}</h1>
+      <p>Peça seu gás pelo app — aponte a câmera do celular para o QR code:</p>
+      <img src="${qrDataUrl}" alt="QR code">
+      <p class="qr-url">${esc(link)}</p>
+    </div>`;
+}
+// Seção de compartilhamento da tela inicial do painel (aba Pedidos):
+// IDs próprios (home-*) para não duplicar os da aba Compartilhar.
+function renderOwnerShareHome(slot, biz) {
+  const link = clientLink(biz.slug);
+  slot.innerHTML = `
+    <div class="card">
+      <h3>🔗 Compartilhar sua revenda</h3>
+      <p class="muted">Seu link de pedidos — quem entra por ele só vê os seus produtos.</p>
+      <div class="linkbox">${esc(link)}</div>
+      <div class="kbd-row">
+        <button class="btn" id="btn-home-copy-link">Copiar link</button>
+        <a class="btn ghost" href="${waShareLink(`Peça seu gás na ${biz.name}! ${link}`)}" target="_blank" rel="noopener">Enviar pelo WhatsApp</a>
+      </div>
+      <div class="qr-box">
+        <div id="home-qr-slot"><p class="muted">Gerando QR…</p></div>
+        <div class="kbd-row" style="justify-content:center">
+          <button class="btn" id="btn-home-qr-download">⬇️ Baixar QR (PNG)</button>
+          <button class="btn ghost" id="btn-home-qr-print">🖨️ Imprimir QR</button>
+        </div>
+      </div>
+    </div>`;
+  $('#btn-home-copy-link').addEventListener('click', () => copyText(link, 'Link copiado!'));
+  let qrDataUrl = '';
+  const qslot = $('#home-qr-slot');
+  try {
+    qrDataUrl = makeQrDataUrl(link);
+    qslot.innerHTML = `<img src="${qrDataUrl}" alt="QR code da ${esc(biz.name)}">`;
+  } catch (e) {
+    qslot.innerHTML = `<div class="alert err">Não consegui gerar o QR neste navegador: ${esc(e.message)} O link acima continua valendo.</div>`;
+  }
+  $('#btn-home-qr-download').addEventListener('click', () => {
+    if (!qrDataUrl) { toast('QR ainda não foi gerado.'); return; }
+    const a = document.createElement('a');
+    a.href = qrDataUrl;
+    a.download = `qr-${biz.slug}.gif`;
+    document.body.appendChild(a); a.click(); a.remove();
+  });
+  $('#btn-home-qr-print').addEventListener('click', () => {
+    if (!qrDataUrl) { toast('QR ainda não foi gerado.'); return; }
+    $('#print-area').innerHTML = qrPrintSheetHtml(biz, link, qrDataUrl);
+    window.print();
+  });
+}
+
+// ---------- Compartilhar (dono): link do cliente + QR code ----------
 function renderOwnerShare(body, biz) {
   const link = clientLink(biz.slug);
   body.innerHTML = `
@@ -1375,7 +2045,7 @@ function renderOwnerShare(body, biz) {
       <div class="linkbox">${esc(link)}</div>
       <div class="kbd-row">
         <button class="btn" id="btn-copy-link">Copiar link</button>
-        <a class="btn ghost" id="btn-share-wa" href="${waLink('', `Peça seu gás na ${biz.name}! ${link}`)}" target="_blank" rel="noopener">Enviar pelo WhatsApp</a>
+        <a class="btn ghost" id="btn-share-wa" href="${waShareLink(`Peça seu gás na ${biz.name}! ${link}`)}" target="_blank" rel="noopener">Enviar pelo WhatsApp</a>
       </div>
     </div>
     <div class="card qr-box">
@@ -1391,11 +2061,7 @@ function renderOwnerShare(body, biz) {
   let qrDataUrl = '';
   const slot = $('#qr-slot');
   try {
-    if (typeof qrcode !== 'function') throw new Error('Biblioteca de QR não carregou.');
-    const qr = qrcode(0, 'M');
-    qr.addData(link);
-    qr.make();
-    qrDataUrl = qr.createDataURL(8, 4);
+    qrDataUrl = makeQrDataUrl(link);
     slot.innerHTML = `<img src="${qrDataUrl}" alt="QR code da ${esc(biz.name)}">`;
   } catch (e) {
     slot.innerHTML = `<div class="alert err">Não consegui gerar o QR neste navegador: ${esc(e.message)} O link acima continua valendo.</div>`;
@@ -1409,20 +2075,25 @@ function renderOwnerShare(body, biz) {
   });
   $('#btn-qr-print').addEventListener('click', () => {
     if (!qrDataUrl) { toast('QR ainda não foi gerado.'); return; }
-    $('#print-area').innerHTML = `<div class="qr-sheet">
-      <p style="font-size:48px;margin:0">🔥</p>
-      <h1>${esc(biz.name)}</h1>
-      <p>Peça seu gás pelo app — aponte a câmera do celular para o QR code:</p>
-      <img src="${qrDataUrl}" alt="QR code">
-      <p class="qr-url">${esc(link)}</p>
-    </div>`;
+    $('#print-area').innerHTML = qrPrintSheetHtml(biz, link, qrDataUrl);
     window.print();
   });
 }
 window.addEventListener('afterprint', () => { $('#print-area').innerHTML = ''; });
 
 // ---------- Ajustes (dono) ----------
+function parseHoursClient(raw) {
+  let obj = null;
+  try { obj = typeof raw === 'string' && raw ? JSON.parse(raw) : raw; } catch { obj = null; }
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const d = (obj && Array.isArray(obj.days) && obj.days[i]) || {};
+    days.push({ closed: d.closed === true, open: d.open || '08:00', close: d.close || '19:00' });
+  }
+  return { enabled: !!(obj && obj.enabled), days };
+}
 async function renderOwnerSettings(body, biz) {
+  const hours = parseHoursClient(biz.hours_json);
   body.innerHTML = `
     <div class="panels-grid">
       <div class="card">
@@ -1493,6 +2164,22 @@ async function renderOwnerSettings(body, biz) {
         </form>
       </div>
       <div class="card">
+        <h3>Horário de funcionamento</h3>
+        <p class="muted">Fora do horário, a loja avisa e só aceita pedido agendado. Desativado = sempre aberto.</p>
+        <form id="hours-form">
+          <label><input type="checkbox" name="hours_enabled" ${hours.enabled ? 'checked' : ''} style="width:auto"> Horário de funcionamento ativo</label>
+          ${hours.days.map((d, i) => `
+            <div class="row" style="align-items:flex-end">
+              <div style="flex:0 0 90px"><strong>${WEEK_DAY_LABEL[i]}</strong></div>
+              <div><label>Abre</label><input name="open_${i}" type="time" value="${esc(d.open)}"></div>
+              <div><label>Fecha</label><input name="close_${i}" type="time" value="${esc(d.close)}"></div>
+              <div style="flex:0 0 auto"><label><input type="checkbox" name="closed_${i}" ${d.closed ? 'checked' : ''} style="width:auto"> Fechado</label></div>
+            </div>`).join('')}
+          <div id="hours-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar horário</button>
+        </form>
+      </div>
+      <div class="card">
         <h3>Trocar senha</h3>
         <form id="password-form">
           <label>Senha atual</label>
@@ -1547,6 +2234,15 @@ async function renderOwnerSettings(body, biz) {
       loyalty_goal: fd.get('loyalty_goal'),
       loyalty_discount_pct: fd.get('loyalty_discount_pct'),
     }, '#fees-msg');
+  });
+  $('#hours-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+      days.push({ closed: fd.get(`closed_${i}`) === 'on', open: fd.get(`open_${i}`) || '08:00', close: fd.get(`close_${i}`) || '19:00' });
+    }
+    await saveProfile({ hours: { enabled: fd.get('hours_enabled') === 'on', days } }, '#hours-msg');
   });
   const pickLogo = async (file) => {
     const msg = $('#logo-msg');

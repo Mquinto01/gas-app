@@ -34,6 +34,7 @@ const emptyData = () => ({
   gas_businesses: [], gas_products: [], gas_orders: [], gas_order_items: [],
   gas_drivers: [], gas_finance_entries: [], gas_loyalty_stamps: [],
   gas_recurring_plans: [], gas_sessions: [], gas_platform: [],
+  gas_coupons: [], gas_gateway_charges: [],
 });
 
 let fileData = null;
@@ -92,6 +93,14 @@ CREATE TABLE IF NOT EXISTS gas_businesses (
   status TEXT DEFAULT 'active', approved BOOLEAN DEFAULT TRUE,
   loyalty_active BOOLEAN DEFAULT FALSE, loyalty_goal INTEGER DEFAULT 10,
   loyalty_discount_pct INTEGER DEFAULT 10,
+  wa_provider TEXT DEFAULT '', wa_base_url TEXT DEFAULT '', wa_instance TEXT DEFAULT '',
+  wa_secret TEXT DEFAULT '', wa_phone_id TEXT DEFAULT '',
+  wa_notify_received BOOLEAN DEFAULT TRUE, wa_notify_preparing BOOLEAN DEFAULT TRUE,
+  wa_notify_ready BOOLEAN DEFAULT TRUE, wa_notify_out BOOLEAN DEFAULT TRUE,
+  wa_notify_done BOOLEAN DEFAULT FALSE, wa_notify_return BOOLEAN DEFAULT TRUE,
+  asaas_api_key TEXT DEFAULT '', asaas_env TEXT DEFAULT 'sandbox', asaas_enabled BOOLEAN DEFAULT FALSE,
+  mp_access_token TEXT DEFAULT '', mp_enabled BOOLEAN DEFAULT FALSE,
+  hours_json TEXT DEFAULT '',
   created_at TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS gas_products (
@@ -114,6 +123,7 @@ CREATE TABLE IF NOT EXISTS gas_orders (
   payment_method TEXT DEFAULT 'pix', payment_status TEXT DEFAULT 'pending',
   payment_note TEXT DEFAULT '', receipt_url TEXT DEFAULT '', receipt_mime TEXT DEFAULT '',
   wa_notified_json TEXT DEFAULT '[]',
+  coupon_code TEXT DEFAULT '', coupon_id TEXT DEFAULT '',
   status TEXT DEFAULT 'received', driver_id TEXT DEFAULT '',
   scheduled_for TEXT DEFAULT '',
   loyalty_stamp_counted BOOLEAN DEFAULT FALSE,
@@ -157,6 +167,20 @@ CREATE TABLE IF NOT EXISTS gas_sessions (
 CREATE TABLE IF NOT EXISTS gas_platform (
   id TEXT PRIMARY KEY, master_hash TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS gas_coupons (
+  id TEXT PRIMARY KEY, business_id TEXT NOT NULL, code TEXT NOT NULL,
+  discount_type TEXT DEFAULT 'percent', percent INTEGER DEFAULT 0,
+  value_cents INTEGER DEFAULT 0, min_order_cents INTEGER DEFAULT 0,
+  valid_until TEXT DEFAULT '', max_uses_per_customer INTEGER DEFAULT 0,
+  active BOOLEAN DEFAULT TRUE, created_at TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS gas_gateway_charges (
+  id TEXT PRIMARY KEY, business_id TEXT NOT NULL, gateway TEXT DEFAULT '',
+  charge_id TEXT DEFAULT '', ref_kind TEXT DEFAULT 'order', ref_id TEXT DEFAULT '',
+  amount_cents INTEGER DEFAULT 0, status TEXT DEFAULT 'pendente',
+  qr_code_image TEXT DEFAULT '', pix_copy_paste TEXT DEFAULT '',
+  created_at TEXT DEFAULT ''
+);
 `;
 
 async function initPg() {
@@ -171,6 +195,25 @@ async function initPg() {
     ['gas_businesses', `loyalty_active BOOLEAN DEFAULT FALSE`],
     ['gas_businesses', `loyalty_goal INTEGER DEFAULT 10`],
     ['gas_businesses', `loyalty_discount_pct INTEGER DEFAULT 10`],
+    ['gas_businesses', `wa_provider TEXT DEFAULT ''`],
+    ['gas_businesses', `wa_base_url TEXT DEFAULT ''`],
+    ['gas_businesses', `wa_instance TEXT DEFAULT ''`],
+    ['gas_businesses', `wa_secret TEXT DEFAULT ''`],
+    ['gas_businesses', `wa_phone_id TEXT DEFAULT ''`],
+    ['gas_businesses', `wa_notify_received BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `wa_notify_preparing BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `wa_notify_ready BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `wa_notify_out BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `wa_notify_done BOOLEAN DEFAULT FALSE`],
+    ['gas_businesses', `wa_notify_return BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `asaas_api_key TEXT DEFAULT ''`],
+    ['gas_businesses', `asaas_env TEXT DEFAULT 'sandbox'`],
+    ['gas_businesses', `asaas_enabled BOOLEAN DEFAULT FALSE`],
+    ['gas_businesses', `mp_access_token TEXT DEFAULT ''`],
+    ['gas_businesses', `mp_enabled BOOLEAN DEFAULT FALSE`],
+    ['gas_businesses', `hours_json TEXT DEFAULT ''`],
+    ['gas_orders', `coupon_code TEXT DEFAULT ''`],
+    ['gas_orders', `coupon_id TEXT DEFAULT ''`],
     ['gas_orders', `loyalty_discount_applied BOOLEAN DEFAULT FALSE`],
     ['gas_orders', `driver_id TEXT DEFAULT ''`],
     ['gas_orders', `wa_notified_json TEXT DEFAULT '[]'`],
@@ -201,6 +244,8 @@ const ORDER_BY = {
   gas_recurring_plans: 'next_date ASC',
   gas_sessions: 'created_at DESC',
   gas_platform: 'id ASC',
+  gas_coupons: 'code ASC',
+  gas_gateway_charges: 'created_at DESC',
 };
 
 const store = {
@@ -269,12 +314,14 @@ const store = {
       await pool.query('DELETE FROM gas_finance_entries WHERE business_id=$1', [id]);
       await pool.query('DELETE FROM gas_loyalty_stamps WHERE business_id=$1', [id]);
       await pool.query('DELETE FROM gas_recurring_plans WHERE business_id=$1', [id]);
+      await pool.query('DELETE FROM gas_coupons WHERE business_id=$1', [id]);
+      await pool.query('DELETE FROM gas_gateway_charges WHERE business_id=$1', [id]);
       await pool.query('DELETE FROM gas_sessions WHERE business_id=$1', [id]);
       await pool.query('DELETE FROM gas_businesses WHERE id=$1', [id]);
       return biz;
     }
     const d = loadFile();
-    for (const coll of ['gas_order_items', 'gas_orders', 'gas_products', 'gas_drivers', 'gas_finance_entries', 'gas_loyalty_stamps', 'gas_recurring_plans', 'gas_sessions']) {
+    for (const coll of ['gas_order_items', 'gas_orders', 'gas_products', 'gas_drivers', 'gas_finance_entries', 'gas_loyalty_stamps', 'gas_recurring_plans', 'gas_coupons', 'gas_gateway_charges', 'gas_sessions']) {
       d[coll] = d[coll].filter((x) => x.business_id !== id);
     }
     d.gas_businesses = d.gas_businesses.filter((b) => b.id !== id);
@@ -341,6 +388,10 @@ const store = {
   async financeForOrder(orderId) {
     if (usePg) { const { rows } = await pool.query('SELECT * FROM gas_finance_entries WHERE order_id=$1 LIMIT 1', [orderId]); return fromPgRow('gas_finance_entries', rows[0]); }
     return loadFile().gas_finance_entries.find((f) => f.order_id === orderId) || null;
+  },
+  async gatewayChargesForRef(businessId, refKind, refId) {
+    if (usePg) { const { rows } = await pool.query('SELECT * FROM gas_gateway_charges WHERE business_id=$1 AND ref_kind=$2 AND ref_id=$3 ORDER BY created_at DESC', [businessId, refKind, refId]); return rows; }
+    return loadFile().gas_gateway_charges.filter((g) => g.business_id === businessId && g.ref_kind === refKind && g.ref_id === refId);
   },
 
   // ----- Master / plataforma -----

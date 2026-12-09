@@ -181,10 +181,11 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 }
 
 /* ---------- Vitrine do cliente: sempre escura ---------- */
-/* A vitrine (#pedir-<slug>), o cadastro (#cadastrar) e o Master
-   (#master) usam este tema: o app coloca a classe dark-store no <body>
-   ao abrir essas telas e tira ao sair delas. A cor da revenda altera
-   SÓ o destaque (--red/--red-dark), nunca o fundo. */
+/* A vitrine (#pedir-<slug>), o cadastro (#cadastrar), o Master
+   (#master) e a página inicial neutra (sem hash) usam este tema: o app
+   coloca a classe dark-store no <body> ao abrir essas telas e tira ao
+   sair delas. A cor da revenda altera SÓ o destaque
+   (--red/--red-dark), nunca o fundo. */
 body.dark-store {
   --bg: #171412;
   --card: #221e1b;
@@ -265,4 +266,13 @@ body.dark-store .status.scheduled { background: #3d2c10; color: #fcd34d; border-
   .qr-sheet h1 { font-size: 26px; margin: 8px 0; }
   .qr-sheet img { width: 90mm; height: 90mm; image-rendering: pixelated; margin: 10px auto; display: block; }
   .qr-sheet .qr-url { font-size: 13px; word-break: break-all; }
+  /* Comanda térmica 72 mm: só o pedido, texto escuro sobre branco. */
+  .ticket { width: 72mm; margin: 0 auto; color: #000; font-family: monospace; font-size: 12px; line-height: 1.4; }
+  .ticket .tk-center { text-align: center; }
+  .ticket .tk-title { font-size: 15px; font-weight: 700; }
+  .ticket .tk-sep { border-top: 1px dashed #000; margin: 6px 0; }
+  .ticket .tk-line { display: flex; justify-content: space-between; gap: 8px; }
+  .ticket .tk-sub { font-size: 11px; color: #333; }
+  .ticket .tk-total { font-weight: 700; font-size: 14px; }
+  .ticket .tk-small { font-size: 11px; }
 }

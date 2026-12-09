@@ -3,14 +3,20 @@
   "version": "1.0.0",
   "description": "Aplicativo de revendas de gás de cozinha — pedidos de botijões (P13/P45) e água, entrega e retirada, Pix, estoque de cheios e vazios, financeiro, multi-revenda, com QR code do link do cliente",
   "main": "server.js",
-  "engines": { "node": ">=18" },
-  "scripts": { "dev": "node server.js", "start": "node server.js" },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js"
+  },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
     "multer": "^1.4.5-lts.1",
-    "pg": "^8.12.0"
+    "pg": "^8.12.0",
+    "xlsx": "^0.18.5"
   }
 }

@@ -17,6 +17,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const cors = require('cors');
+const XLSX = require('xlsx');
 const store = require('./db');
 
 const app = express();
@@ -72,6 +73,17 @@ const imageUpload = (maxMB, label) => multer({
 const logoUpload = imageUpload(2, 'Logo');
 const itemImageUpload = imageUpload(4, 'Foto do produto');
 
+// Planilha de estoque: .xlsx, .xls ou .csv (até 2 MB), só na memória.
+const sheetUpload = multer({
+  storage,
+  limits: { fileSize: 2 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = /\.(xlsx|xls|csv)$/i.test(file.originalname || '');
+    if (ok) return cb(null, true);
+    const err = new Error('Envie uma planilha .xlsx, .xls ou .csv (até 2 MB).'); err.status = 400; cb(err, false);
+  },
+});
+
 const SUSPENDED_MSG = 'Esta revenda está temporariamente suspensa. Fale com a revenda para regularizar.';
 const SUSPENDED_MSG_OWNER = 'Esta revenda está temporariamente suspensa. Fale com o administrador da plataforma para regularizar.';
 const PENDING_MSG = 'Esta revenda está aguardando aprovação. Fale com a revenda para saber quando o cadastro será liberado.';
@@ -91,9 +103,17 @@ function verifyToken(req) {
   if (!token) return null;
   try { return jwt.verify(token, JWT_SECRET); } catch { return null; }
 }
+function maskSecret(v) {
+  const s = String(v || '');
+  if (!s) return '';
+  return s.length > 4 ? `••••${s.slice(-4)}` : '••••';
+}
 function publicBusiness(b) {
   if (!b) return null;
-  const { password_hash, ...rest } = b;
+  // Chaves de integração NUNCA saem do servidor em valor: nem na API
+  // pública, nem no perfil do dono. A tela mostra só os últimos 4
+  // caracteres (via /api/owner/integrations) e em branco mantém a salva.
+  const { password_hash, wa_secret, asaas_api_key, mp_access_token, ...rest } = b;
   rest.approved = rest.approved !== false;
   rest.status = rest.status || 'active';
   rest.brand_color = validBrandColor(rest.brand_color) ? rest.brand_color : DEFAULT_BRAND_COLOR;
@@ -103,6 +123,12 @@ function storefrontBusiness(b) {
   const p = publicBusiness(b);
   p.pixConfigured = Boolean(b.pix_key);
   p.loyalty = publicLoyalty(b);
+  // O cliente só precisa saber SE o gateway está ativo — nunca a chave.
+  p.pixGateway = Boolean((b.asaas_enabled && b.asaas_api_key) || (b.mp_enabled && b.mp_access_token));
+  p.cardGateway = p.pixGateway;
+  const hours = parseHours(b.hours_json);
+  p.hours = hours;
+  p.isOpen = isOpenNow(b, new Date()).open;
   return p;
 }
 function validBrandColor(v) {
@@ -201,6 +227,371 @@ function authMaster(req, res, next) {
   next();
 }
 
+// ---------- WhatsApp (por revenda) ----------
+// Provedores: Evolution API, Z-API ou Meta Cloud API. Sem provedor
+// configurado, nada é enviado automaticamente — os botões manuais de
+// WhatsApp (wa.me) continuam funcionando. Cada aviso sai uma única vez
+// por pedido (orders.wa_notified_json); o lembrete de retorno (20+ dias
+// sem pedir) é enviado pelo botão do dono em Clientes.
+function waNumberBR(raw) {
+  const d = String(raw || '').replace(/\D/g, '').replace(/^0+/, '');
+  if (!d) return '';
+  if (d.startsWith('55') && d.length >= 12) return d;
+  return `55${d}`;
+}
+function waConfigured(biz) {
+  if (!biz || !biz.wa_provider || biz.wa_provider === 'none') return false;
+  if (biz.wa_provider === 'evolution') return Boolean(biz.wa_base_url && biz.wa_instance && biz.wa_secret);
+  if (biz.wa_provider === 'zapi') return Boolean(biz.wa_instance && biz.wa_secret);
+  if (biz.wa_provider === 'meta') return Boolean(biz.wa_phone_id && biz.wa_secret);
+  return false;
+}
+// Chamadas a provedores externos (WhatsApp, Asaas, Mercado Pago) com
+// tempo limite: um provedor fora do ar não pode travar a criação de
+// pedidos nem o painel do dono — o erro volta em segundos, não minutos.
+const FETCH_TIMEOUT_MS = 10000;
+const fetchTimeout = () => AbortSignal.timeout(FETCH_TIMEOUT_MS);
+async function sendWhatsApp(biz, to, text) {
+  const phone = waNumberBR(to);
+  if (!phone) throw new Error('Número de WhatsApp inválido.');
+  if (!waConfigured(biz)) throw new Error('WhatsApp não configurado nesta revenda. Conecte o provedor em Integrações.');
+  let res;
+  if (biz.wa_provider === 'evolution') {
+    const base = String(biz.wa_base_url).replace(/\/+$/, '');
+    res = await fetch(`${base}/message/sendText/${encodeURIComponent(biz.wa_instance)}`, {
+      method: 'POST',
+      signal: fetchTimeout(),
+      headers: { 'Content-Type': 'application/json', apikey: biz.wa_secret },
+      body: JSON.stringify({ number: phone, text }),
+    });
+  } else if (biz.wa_provider === 'zapi') {
+    res = await fetch(`https://api.z-api.io/instances/${encodeURIComponent(biz.wa_instance)}/token/${encodeURIComponent(biz.wa_secret)}/send-text`, {
+      method: 'POST',
+      signal: fetchTimeout(),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, message: text }),
+    });
+  } else if (biz.wa_provider === 'meta') {
+    res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(biz.wa_phone_id)}/messages`, {
+      method: 'POST',
+      signal: fetchTimeout(),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${biz.wa_secret}` },
+      body: JSON.stringify({ messaging_product: 'whatsapp', to: phone, type: 'text', text: { body: text } }),
+    });
+  } else throw new Error('Provedor de WhatsApp desconhecido.');
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`WhatsApp (${biz.wa_provider}) recusou o envio (HTTP ${res.status}). ${body.slice(0, 120)}`);
+  }
+  return true;
+}
+// Envia uma vez só por evento. Sem provedor, volta false em silêncio.
+async function maybeNotify(biz, order, event, text) {
+  const flag = { received: 'wa_notify_received', preparing: 'wa_notify_preparing', ready: 'wa_notify_ready', out: 'wa_notify_out', done: 'wa_notify_done' }[event];
+  if (flag && biz[flag] === false) return { sent: false, reason: 'disabled' };
+  if (!waConfigured(biz)) return { sent: false, reason: 'not_configured' };
+  const notified = Array.isArray(order.wa_notified_json) ? order.wa_notified_json : [];
+  if (notified.includes(event)) return { sent: false, reason: 'already_sent' };
+  try {
+    await sendWhatsApp(biz, order.customer_phone, text);
+  } catch (e) {
+    return { sent: false, reason: 'error', error: e.message };
+  }
+  await store.update('gas_orders', order.id, { wa_notified_json: [...notified, event] });
+  return { sent: true };
+}
+function orderNotifyText(biz, order, event) {
+  const base = `Olá ${order.customer_name}! Aqui é da ${biz.name}.`;
+  const map = {
+    received: order.scheduled_for
+      ? `${base} Seu pedido #${order.number} foi agendado para ${fmtScheduled(order.scheduled_for)}. Total: ${fmtBRL(order.total_cents)}.`
+      : `${base} Seu pedido #${order.number} foi recebido. Total: ${fmtBRL(order.total_cents)}.`,
+    preparing: `${base} Seu pedido #${order.number} está sendo preparado!`,
+    ready: `${base} Seu pedido #${order.number} está pronto para retirada! Pode vir buscar.`,
+    out: `${base} Seu pedido #${order.number} saiu para entrega!`,
+    done: `${base} Seu pedido #${order.number} foi concluído. Obrigado pela preferência!`,
+  };
+  return map[event] || map.received;
+}
+
+// ---------- Gateway (Asaas / Mercado Pago) ----------
+// Pix com QR/copia-e-cola do gateway e cartão via checkout externo.
+// Sem gateway configurado, as opções aparecem como indisponíveis —
+// nunca simuladas. O webhook NUNCA é confiado sozinho: o pagamento só
+// é confirmado depois de consultar o provedor com a chave da revenda.
+function asaasBase(biz) {
+  return biz.asaas_env === 'producao' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
+}
+async function asaasFetch(biz, path, opts = {}) {
+  const res = await fetch(`${asaasBase(biz)}${path}`, {
+    ...opts,
+    signal: fetchTimeout(),
+    headers: { 'Content-Type': 'application/json', access_token: biz.asaas_api_key, ...(opts.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.errors ? data.errors.map((e) => e.description).join('; ') : `Asaas recusou (HTTP ${res.status}).`);
+  return data;
+}
+async function mpFetch(biz, path, opts = {}) {
+  const res = await fetch(`https://api.mercadopago.com${path}`, {
+    ...opts,
+    signal: fetchTimeout(),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${biz.mp_access_token}`, ...(opts.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || `Mercado Pago recusou (HTTP ${res.status}).`);
+  return data;
+}
+function gatewayRef(kind, id) { return `${kind}:${id}`; }
+function parseGatewayRef(ref) {
+  const m = /^(\w+):(.+)$/.exec(String(ref || ''));
+  return m ? { kind: m[1], id: m[2] } : null;
+}
+function gatewayPixEnabled(biz) {
+  return Boolean((biz.asaas_enabled && biz.asaas_api_key) || (biz.mp_enabled && biz.mp_access_token));
+}
+function preferredGateway(biz) {
+  if (biz.asaas_enabled && biz.asaas_api_key) return 'asaas';
+  if (biz.mp_enabled && biz.mp_access_token) return 'mercadopago';
+  return '';
+}
+async function createAsaasPix(biz, refKind, refId, amountCents, description, clientName, clientPhone) {
+  const customer = await asaasFetch(biz, '/customers', {
+    method: 'POST',
+    body: JSON.stringify({ name: clientName || 'Cliente', mobilePhone: waNumberBR(clientPhone) || undefined }),
+  });
+  const payment = await asaasFetch(biz, '/payments', {
+    method: 'POST',
+    body: JSON.stringify({
+      customer: customer.id, billingType: 'PIX', value: Number(amountCents || 0) / 100,
+      dueDate: store.todayStr(), description, externalReference: gatewayRef(refKind, refId),
+    }),
+  });
+  const qr = await asaasFetch(biz, `/payments/${payment.id}/pixQrCode`);
+  return { gateway: 'asaas', chargeId: payment.id, qrCodeImage: qr.encodedImage ? `data:image/png;base64,${qr.encodedImage}` : '', pixCopyPaste: qr.payload || '' };
+}
+async function createMercadoPagoPix(biz, refKind, refId, amountCents, description, clientName, clientEmail, req) {
+  const baseUrl = process.env.PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+  const email = /@/.test(String(clientEmail || '')) ? String(clientEmail) : 'cliente@gas.app';
+  const payment = await mpFetch(biz, '/v1/payments', {
+    method: 'POST',
+    headers: { 'X-Idempotency-Key': gatewayRef(refKind, refId) },
+    body: JSON.stringify({
+      transaction_amount: Number(amountCents || 0) / 100,
+      payment_method_id: 'pix', description,
+      external_reference: gatewayRef(refKind, refId),
+      notification_url: `${baseUrl}/api/webhooks/mercadopago`,
+      payer: { email, first_name: clientName || 'Cliente' },
+    }),
+  });
+  const td = payment.point_of_interaction && payment.point_of_interaction.transaction_data;
+  return {
+    gateway: 'mercadopago', chargeId: String(payment.id),
+    qrCodeImage: td && td.qr_code_base64 ? `data:image/png;base64,${td.qr_code_base64}` : '',
+    pixCopyPaste: (td && td.qr_code) || '',
+  };
+}
+async function createGatewayPix(biz, refKind, refId, amountCents, description, clientName, clientPhone, clientEmail, gateway, req) {
+  const gw = gateway || preferredGateway(biz);
+  if (gw === 'asaas') return createAsaasPix(biz, refKind, refId, amountCents, description, clientName, clientPhone);
+  if (gw === 'mercadopago') return createMercadoPagoPix(biz, refKind, refId, amountCents, description, clientName, clientEmail, req);
+  throw new Error('Nenhum gateway de pagamento ativo. Ative Asaas ou Mercado Pago em Integrações.');
+}
+// Cartão via checkout externo do gateway (o cliente paga no site do
+// provedor e volta para o app). Sem gateway, a opção não aparece.
+async function createCardCheckout(biz, order, req) {
+  const baseUrl = process.env.PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+  const valueReais = Number(order.total_cents || 0) / 100;
+  if (biz.mp_enabled && biz.mp_access_token) {
+    const data = await mpFetch(biz, '/checkout/preferences', {
+      method: 'POST',
+      body: JSON.stringify({
+        external_reference: gatewayRef('order', order.id),
+        items: [{ title: `Pedido #${order.number} — ${biz.name}`, quantity: 1, unit_price: valueReais, currency_id: 'BRL' }],
+        back_urls: { success: baseUrl, failure: baseUrl, pending: baseUrl },
+        auto_return: 'approved',
+      }),
+    });
+    return { checkoutUrl: data.sandbox_init_point || data.init_point || '', provider: 'mercadopago', preferenceId: data.id || '' };
+  }
+  if (biz.asaas_enabled && biz.asaas_api_key) {
+    const due = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+    const data = await asaasFetch(biz, '/paymentLinks', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: `Pedido #${order.number} — ${biz.name}`,
+        billingType: 'CREDIT_CARD', chargeType: 'DETACHED', value: valueReais,
+        dueDateLimitDays: 3, endDate: due,
+        description: `Pedido #${order.number} da revenda ${biz.name}`,
+        externalReference: gatewayRef('order', order.id),
+      }),
+    });
+    return { checkoutUrl: data.url || '', provider: 'asaas', paymentLinkId: data.id || '' };
+  }
+  throw new Error('Nenhum gateway de pagamento ativo. Ative Asaas ou Mercado Pago em Integrações.');
+}
+// Confirmação de pagamento vinda de um gateway (webhook verificado):
+// a cobrança vira "pago", o pedido vira "pago" e a receita entra no
+// Financeiro UMA única vez (na hora, se o pedido já estiver concluído;
+// senão, na conclusão — o fluxo de status já lança quando pago).
+async function confirmGatewayPayment(biz, refKind, refId) {
+  const charges = await store.gatewayChargesForRef(biz.id, refKind, refId);
+  for (const g of charges.filter((x) => x.status !== 'pago')) {
+    await store.update('gas_gateway_charges', g.id, { status: 'pago' });
+  }
+  if (refKind !== 'order') return false;
+  const order = await store.get('gas_orders', refId);
+  if (!order || order.business_id !== biz.id) return false;
+  if (order.payment_status !== 'paid') {
+    await store.update('gas_orders', order.id, { payment_status: 'paid', updated_at: new Date().toISOString() });
+  }
+  const updated = await store.get('gas_orders', order.id);
+  if (updated.status === 'done') await recordOrderRevenue(updated);
+  return true;
+}
+
+// ---------- Cupons de desconto ----------
+// Código sempre em maiúsculas, sem espaços. O desconto é sobre o
+// subtotal (itens), nunca sobre a taxa de entrega. Percentual usa
+// Math.floor para nunca descontar mais do que o combinado; valor fixo
+// é limitado ao subtotal (o total nunca fica negativo).
+function normalizeCouponCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+function couponDiscountCents(coupon, subtotalCents) {
+  if (!coupon) return 0;
+  if (coupon.discount_type === 'fixed') return Math.min(Math.max(0, Number(coupon.value_cents) || 0), subtotalCents);
+  return Math.floor(subtotalCents * (Math.min(100, Math.max(0, Number(coupon.percent) || 0)) / 100));
+}
+async function validateCoupon(biz, code, customerPhone, subtotalCents) {
+  const norm = normalizeCouponCode(code);
+  if (!norm) throw new Error('Informe o código do cupom.');
+  const all = await store.listSafe('gas_coupons', biz.id);
+  const coupon = all.find((c) => normalizeCouponCode(c.code) === norm);
+  if (!coupon) throw new Error('Cupom não encontrado. Confira o código e tente de novo.');
+  if (coupon.active === false) throw new Error('Este cupom está desativado.');
+  if (coupon.valid_until && String(coupon.valid_until).slice(0, 10) < store.todayStr()) {
+    throw new Error('Este cupom expirou.');
+  }
+  if (Number(coupon.min_order_cents || 0) > 0 && subtotalCents < Number(coupon.min_order_cents)) {
+    throw new Error(`Este cupom só vale para pedidos a partir de ${fmtBRL(coupon.min_order_cents)} (sem a taxa de entrega).`);
+  }
+  const maxUses = Number(coupon.max_uses_per_customer || 0);
+  if (maxUses > 0 && customerPhone) {
+    const orders = await store.listSafe('gas_orders', biz.id);
+    const used = orders.filter((o) => o.coupon_id === coupon.id
+      && o.customer_phone === String(customerPhone).trim()
+      && o.status !== 'cancelled').length;
+    if (used >= maxUses) throw new Error('Você já usou este cupom o número máximo de vezes.');
+  }
+  const discountCents = couponDiscountCents(coupon, subtotalCents);
+  if (discountCents <= 0) throw new Error('Este cupom não dá desconto para este pedido.');
+  return { coupon, discountCents };
+}
+function publicCoupon(c) {
+  return {
+    id: c.id, code: c.code, discount_type: c.discount_type,
+    percent: Number(c.percent) || 0, value_cents: Number(c.value_cents) || 0,
+    min_order_cents: Number(c.min_order_cents) || 0, valid_until: c.valid_until || '',
+    max_uses_per_customer: Number(c.max_uses_per_customer) || 0,
+    active: c.active !== false, created_at: c.created_at || '',
+  };
+}
+function parseCouponBody(body) {
+  const type = String(body.discountType || body.discount_type || 'percent');
+  if (!['percent', 'fixed'].includes(type)) return { error: 'Tipo de cupom inválido (percent ou fixed).' };
+  const code = normalizeCouponCode(body.code);
+  if (!code) return { error: 'Informe o código do cupom (ex.: BEMVINDO10).' };
+  if (code.length > 30) return { error: 'O código pode ter no máximo 30 caracteres.' };
+  const patch = { code, discount_type: type };
+  if (type === 'percent') {
+    const percent = parseInt(body.percent, 10);
+    if (Number.isNaN(percent) || percent < 1 || percent > 100) return { error: 'O percentual precisa ser de 1 a 100.' };
+    patch.percent = percent; patch.value_cents = 0;
+  } else {
+    const valueCents = parseInt(body.valueCents ?? body.value_cents, 10);
+    if (Number.isNaN(valueCents) || valueCents <= 0) return { error: 'O valor fixo precisa ser maior que zero (em centavos).' };
+    patch.value_cents = valueCents; patch.percent = 0;
+  }
+  const minOrder = parseInt(body.minOrderCents ?? body.min_order_cents, 10);
+  patch.min_order_cents = Number.isNaN(minOrder) ? 0 : Math.max(0, minOrder);
+  const validUntil = String(body.validUntil ?? body.valid_until ?? '').trim();
+  if (validUntil && !/^\d{4}-\d{2}-\d{2}$/.test(validUntil)) return { error: 'Validade inválida — use o formato AAAA-MM-DD.' };
+  patch.valid_until = validUntil;
+  const maxUses = parseInt(body.maxUsesPerCustomer ?? body.max_uses_per_customer, 10);
+  patch.max_uses_per_customer = Number.isNaN(maxUses) ? 0 : Math.max(0, maxUses);
+  if (body.active !== undefined) patch.active = body.active === true || body.active === 'true';
+  return { patch };
+}
+
+// ---------- Horário de funcionamento ----------
+// Por revenda, 7 dias (domingo=0 … sábado=6) com abrir/fechar ou dia
+// fechado. Desativado = sempre aberto (comportamento antigo). Guardado
+// como JSON em hours_json. Fora do horário, a vitrine avisa e o pedido
+// "para agora" é recusado — só pedido agendado passa.
+function defaultHours() {
+  return { enabled: false, days: Array.from({ length: 7 }, () => ({ closed: false, open: '08:00', close: '19:00' })) };
+}
+function parseHours(raw) {
+  let obj = raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { obj = JSON.parse(raw); } catch { return defaultHours(); }
+  }
+  if (!obj || typeof obj !== 'object') return defaultHours();
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const d = (Array.isArray(obj.days) && obj.days[i]) || {};
+    days.push({
+      closed: d.closed === true,
+      open: parseHHMM(d.open) !== null ? String(d.open) : '08:00',
+      close: parseHHMM(d.close) !== null ? String(d.close) : '19:00',
+    });
+  }
+  return { enabled: obj.enabled === true, days };
+}
+function isOpenNow(biz, now = new Date()) {
+  const hours = parseHours(biz.hours_json);
+  if (!hours.enabled) return { open: true, hours, today: hours.days[new Date().getDay()] };
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: BIZ_TZ, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  const wd = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[get('weekday')] ?? new Date().getDay();
+  const today = hours.days[wd];
+  if (today.closed) return { open: false, hours, today, reason: 'closed_day' };
+  const nowMin = Number(get('hour')) * 60 + Number(get('minute'));
+  const openMin = parseHHMM(today.open);
+  const closeMin = parseHHMM(today.close);
+  if (nowMin < openMin) return { open: false, hours, today, reason: 'before_open' };
+  if (nowMin >= closeMin) return { open: false, hours, today, reason: 'after_close' };
+  return { open: true, hours, today };
+}
+
+// ---------- Catálogo padrão de produtos ----------
+// Toda revenda nova nasce com os mesmos produtos da demo (P13, P45 e
+// água 20 L, com os preços padrão) — mas INATIVOS: o dono só escolhe
+// quais ele vende e ativa, sem cadastrar do zero. Ele pode editar os
+// preços e criar outros produtos. Revendas já cadastradas que ainda
+// não têm nenhum produto ganham o catálogo no próximo boot (backfill).
+const DEFAULT_PRODUCTS = [
+  { name: 'Botijão P13', kind: 'p13', description: 'Botijão de gás de cozinha 13 kg — o mais usado em casa.', price_exchange_cents: 11000, price_full_cents: 31000, sort_order: 0 },
+  { name: 'Botijão P45', kind: 'p45', description: 'Botijão de gás 45 kg — para restaurantes e uso maior.', price_exchange_cents: 32000, price_full_cents: 52000, sort_order: 1 },
+  { name: 'Água mineral 20 L', kind: 'agua', description: 'Galão de água mineral 20 litros.', price_exchange_cents: 1200, price_full_cents: 3200, sort_order: 2 },
+];
+async function seedDefaultProducts(businessId) {
+  const existing = await store.listSafe('gas_products', businessId);
+  if (existing.length) return 0;
+  const now = new Date().toISOString();
+  for (const p of DEFAULT_PRODUCTS) {
+    await store.create('gas_products', {
+      id: store.uid('prod'), business_id: businessId,
+      name: p.name, kind: p.kind, description: p.description,
+      price_exchange_cents: p.price_exchange_cents, price_full_cents: p.price_full_cents,
+      image_url: '', available: false, sort_order: p.sort_order,
+      stock_full: 0, stock_empty: 0, min_stock: 0, created_at: now,
+    });
+  }
+  return DEFAULT_PRODUCTS.length;
+}
+
 // ---------- Fidelidade por selos ----------
 // Regras: só o pedido CONCLUÍDO (status 'done') soma 1 selo para o
 // WhatsApp do cliente, naquela revenda. Pedido cancelado não soma.
@@ -294,7 +685,7 @@ app.get('/api/public/storefront/:slug?', async (req, res) => {
   if (biz.approved === false) {
     return res.json({ business, suspended: false, pending: true, products: [] });
   }
-  const products = await store.listSafe('gas_products', biz.id);
+  const products = (await store.listSafe('gas_products', biz.id)).filter((p) => p.available !== false);
   res.json({ business, suspended: false, pending: false, products });
 });
 
@@ -324,9 +715,23 @@ app.post('/api/public/orders', async (req, res) => {
   }
   if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'O carrinho está vazio.' });
   if (items.length > 10) return res.status(400).json({ error: 'No máximo 10 itens por pedido.' });
-  const payMethod = ['pix', 'dinheiro', 'cartao', 'na_entrega'].includes(paymentMethod) ? paymentMethod : 'pix';
+  const payMethod = ['pix', 'dinheiro', 'cartao', 'na_entrega', 'pix_qr', 'card_online'].includes(paymentMethod) ? paymentMethod : 'pix';
   if (payMethod === 'pix' && !biz.pix_key) {
     return res.status(400).json({ error: 'Esta revenda ainda não cadastrou a conta Pix. Escolha outro pagamento ou fale com a revenda.' });
+  }
+  if ((payMethod === 'pix_qr' || payMethod === 'card_online') && !gatewayPixEnabled(biz)) {
+    return res.status(400).json({ error: 'Pagamento online indisponível — a revenda ainda não ativou o gateway (Asaas ou Mercado Pago). Escolha outro pagamento ou fale com a revenda.' });
+  }
+  // Fora do horário de funcionamento, só pedido agendado passa.
+  if (!wantsSchedule) {
+    const open = isOpenNow(biz);
+    if (!open.open) {
+      const t = open.today;
+      const msg = open.reason === 'closed_day'
+        ? 'A revenda está fechada hoje. Você pode agendar o pedido para outro dia.'
+        : `A revenda está fora do horário de atendimento (hoje: ${t.open} às ${t.close}). Você pode agendar o pedido.`;
+      return res.status(400).json({ error: msg });
+    }
   }
 
   const products = await store.listSafe('gas_products', biz.id);
@@ -362,15 +767,25 @@ app.post('/api/public/orders', async (req, res) => {
     return res.status(400).json({ error: `Pedido mínimo de ${fmtBRL(biz.min_order_cents)} (sem a taxa de entrega).` });
   }
   // Fidelidade: cartela completa = desconto automático neste pedido.
+  // Cupom de desconto (se informado): vale sobre o subtotal; a
+  // fidelidade, se também valer, é calculada sobre o que sobrou.
   let discountCents = 0;
+  let coupon = null;
+  if (req.body.couponCode !== undefined && String(req.body.couponCode || '').trim() !== '') {
+    try {
+      const v = await validateCoupon(biz, req.body.couponCode, String(customerPhone).trim(), subtotal);
+      coupon = v.coupon;
+      discountCents += v.discountCents;
+    } catch (e) { return res.status(400).json({ error: e.message }); }
+  }
   let loyaltyApplied = false;
   let loyaltyRow = null;
   const program = publicLoyalty(biz);
   if (program.active) {
     loyaltyRow = await getLoyaltyRow(biz.id, String(customerPhone).trim());
     if (loyaltyRow && Number(loyaltyRow.stamps || 0) >= program.goal) {
-      discountCents = Math.floor(subtotal * (program.discount_pct / 100));
-      loyaltyApplied = discountCents > 0;
+      const loyaltyDiscount = Math.floor((subtotal - discountCents) * (program.discount_pct / 100));
+      if (loyaltyDiscount > 0) { discountCents += loyaltyDiscount; loyaltyApplied = true; }
     }
   }
   const deliveryFee = orderType === 'delivery' ? Number(biz.delivery_fee_cents || 0) : 0;
@@ -388,6 +803,7 @@ app.post('/api/public/orders', async (req, res) => {
     } : null,
     notes: String(notes || ''), subtotal_cents: subtotal, delivery_fee_cents: deliveryFee,
     discount_cents: discountCents, loyalty_discount_applied: loyaltyApplied,
+    coupon_code: coupon ? coupon.code : '', coupon_id: coupon ? coupon.id : '',
     total_cents: total, payment_method: payMethod, payment_status: 'pending',
     payment_note: '', receipt_url: '', receipt_mime: '',
     wa_notified_json: [], status: 'received', driver_id: '',
@@ -395,6 +811,29 @@ app.post('/api/public/orders', async (req, res) => {
     created_at: now, updated_at: now,
   };
   await store.create('gas_orders', order);
+  // Pagamento online pelo gateway: a cobrança é criada ANTES dos itens.
+  // Se o provedor recusar, o pedido é apagado e o erro dele é devolvido
+  // — nunca fica pedido sem cobrança nem cobrança sem pedido.
+  let gatewayPix = null;
+  let cardCheckout = null;
+  if (payMethod === 'pix_qr' || payMethod === 'card_online') {
+    try {
+      if (payMethod === 'pix_qr') {
+        const pix = await createGatewayPix(biz, 'order', order.id, total, `Pedido #${number} — ${biz.name}`, String(customerName).trim(), String(customerPhone).trim(), '', '', req);
+        const saved = await store.create('gas_gateway_charges', {
+          id: store.uid('gw'), business_id: biz.id, gateway: pix.gateway, charge_id: pix.chargeId,
+          ref_kind: 'order', ref_id: order.id, amount_cents: total, status: 'pendente',
+          qr_code_image: pix.qrCodeImage || '', pix_copy_paste: pix.pixCopyPaste || '', created_at: now,
+        });
+        gatewayPix = { ...pix, id: saved.id, amount_cents: total, status: 'pendente' };
+      } else {
+        cardCheckout = await createCardCheckout(biz, order, req);
+      }
+    } catch (e) {
+      await store.remove('gas_orders', order.id);
+      return res.status(400).json({ error: e.message });
+    }
+  }
   for (const l of lines) {
     await store.create('gas_order_items', {
       id: store.uid('oi'), order_id: order.id, business_id: biz.id,
@@ -408,9 +847,13 @@ app.post('/api/public/orders', async (req, res) => {
       stamps: 0, rewards_earned: Number(loyaltyRow.rewards_earned || 0) + 1, updated_at: now,
     });
   }
+  // Aviso automático de pedido recebido (uma única vez, se configurado).
+  await maybeNotify(biz, order, 'received', orderNotifyText(biz, order, 'received'));
   res.status(201).json({
     order,
     pix: payMethod === 'pix' ? { key: biz.pix_key, type: biz.pix_key_type, holder: biz.pix_holder_name, amount_cents: total } : null,
+    gatewayPix,
+    cardCheckout,
     loyaltyApplied,
   });
 });
@@ -511,6 +954,9 @@ app.post('/api/businesses/register', async (req, res) => {
     created_at: new Date().toISOString(),
   };
   await store.createBusiness(biz);
+  // Catálogo padrão: a revenda nova já nasce com P13, P45 e água 20 L
+  // (preços da demo), INATIVOS — o dono só ativa os que vende.
+  await seedDefaultProducts(biz.id);
   // Revenda nova nasce PENDENTE: não entra na área da revenda — vê a
   // página do cliente com o aviso de aguardando aprovação. O login só
   // é liberado depois que o Master aprova.
@@ -573,6 +1019,9 @@ app.post('/api/owner/profile', authOwner, async (req, res) => {
     const p = parseInt(req.body.loyalty_discount_pct, 10);
     if (Number.isNaN(p) || p < 1 || p > 90) return res.status(400).json({ error: 'O desconto de fidelidade precisa ser de 1 a 90%.' });
     patch.loyalty_discount_pct = p;
+  }
+  if (req.body.hours !== undefined) {
+    patch.hours_json = JSON.stringify(parseHours(req.body.hours));
   }
   if (patch.name !== undefined && !patch.name) return res.status(400).json({ error: 'O nome da revenda não pode ficar vazio.' });
   if (patch.email !== undefined) delete patch.email; // e-mail não troca por aqui.
@@ -768,6 +1217,11 @@ app.post('/api/owner/orders/:id/status', authOwner, async (req, res) => {
     }
     if (updated.payment_status === 'paid') await recordOrderRevenue(updated);
   }
+  // Aviso automático de mudança de status (uma única vez, se configurado).
+  const notifyEvent = { preparing: 'preparing', ready: 'ready', out: 'out', done: 'done' }[status];
+  if (notifyEvent) {
+    await maybeNotify(req.business, updated, notifyEvent, orderNotifyText(req.business, updated, notifyEvent));
+  }
   res.json({ order: updated });
 });
 
@@ -881,6 +1335,514 @@ app.get('/api/owner/loyalty', authOwner, async (req, res) => {
     customers: rows.length,
   };
   res.json({ loyalty: publicLoyalty(req.business), stats });
+});
+
+// ---------- Cupons de desconto (público: validar no checkout) ----------
+app.post('/api/public/coupons/validate', async (req, res) => {
+  const { slug, code, phone, subtotalCents } = req.body;
+  const biz = slug ? await store.getBusinessBySlug(String(slug)) : null;
+  if (!biz) return res.status(404).json({ error: 'Revenda não encontrada.' });
+  if (blockedCheck(biz, res)) return;
+  if (pendingCheck(biz, res)) return;
+  try {
+    const { coupon, discountCents } = await validateCoupon(biz, code, phone ? String(phone).trim() : '', Number(subtotalCents) || 0);
+    res.json({ valid: true, coupon: publicCoupon(coupon), discountCents });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// ---------- Integrações (dono): WhatsApp + Asaas + Mercado Pago ----------
+// Segredos nunca voltam em texto claro: a tela mostra só os últimos 4
+// caracteres e campo em branco mantém a chave salva.
+const WA_NOTIFY_DEFAULTS = { wa_notify_received: true, wa_notify_preparing: true, wa_notify_ready: true, wa_notify_out: true, wa_notify_done: false, wa_notify_return: true };
+const INTEGRATION_FIELDS = ['wa_provider', 'wa_base_url', 'wa_instance', 'wa_phone_id',
+  'wa_notify_received', 'wa_notify_preparing', 'wa_notify_ready', 'wa_notify_out', 'wa_notify_done', 'wa_notify_return',
+  'asaas_env', 'asaas_enabled', 'mp_enabled'];
+const INTEGRATION_SECRETS = ['wa_secret', 'asaas_api_key', 'mp_access_token'];
+function publicIntegrations(biz) {
+  const out = {};
+  for (const f of INTEGRATION_FIELDS) {
+    if (biz[f] !== undefined && biz[f] !== null) out[f] = biz[f];
+    else if (WA_NOTIFY_DEFAULTS[f] !== undefined) out[f] = WA_NOTIFY_DEFAULTS[f];
+    else if (f.endsWith('_enabled')) out[f] = false;
+    else if (f === 'asaas_env') out[f] = 'sandbox';
+    else out[f] = '';
+  }
+  for (const f of INTEGRATION_SECRETS) out[`${f}_masked`] = maskSecret(biz[f]);
+  return out;
+}
+app.get('/api/owner/integrations', authOwner, async (req, res) => {
+  res.json({ integrations: publicIntegrations(req.business) });
+});
+app.post('/api/owner/integrations', authOwner, async (req, res) => {
+  const patch = {};
+  for (const f of INTEGRATION_FIELDS) {
+    if (req.body[f] === undefined) continue;
+    if (f.startsWith('wa_notify') || f.endsWith('_enabled')) patch[f] = req.body[f] === true || req.body[f] === 'true';
+    else if (f === 'wa_provider') patch[f] = ['none', 'evolution', 'zapi', 'meta'].includes(String(req.body[f])) ? String(req.body[f]) : 'none';
+    else if (f === 'asaas_env') patch[f] = req.body[f] === 'producao' ? 'producao' : 'sandbox';
+    else patch[f] = String(req.body[f] || '').trim();
+  }
+  // Chaves: valor vazio ou mascarado = manter a chave já salva.
+  for (const f of INTEGRATION_SECRETS) {
+    const v = req.body[f];
+    if (v !== undefined && String(v).trim() !== '' && !String(v).startsWith('••••')) patch[f] = String(v).trim();
+  }
+  const updated = await store.updateBusiness(req.business.id, patch);
+  res.json({ integrations: publicIntegrations(updated) });
+});
+app.post('/api/owner/whatsapp-test', authOwner, async (req, res) => {
+  const to = String(req.body.to || req.business.whatsapp || '').trim();
+  if (!to) return res.status(400).json({ error: 'Informe o número para o teste (ou cadastre o WhatsApp da revenda).' });
+  try {
+    await sendWhatsApp(req.business, to, `Teste do app ${req.business.name}: sua integração de WhatsApp está funcionando!`);
+    res.json({ ok: true, message: 'Mensagem de teste enviada. Confira no WhatsApp.' });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+// Lembrete de retorno (cliente 20+ dias sem pedir): enviado pelo botão
+// do dono em Clientes, pelo provedor configurado — não abre o wa.me.
+app.post('/api/owner/customers/return-reminder', authOwner, async (req, res) => {
+  const phone = String(req.body.phone || '').trim();
+  const name = String(req.body.name || '').trim();
+  if (!phone) return res.status(400).json({ error: 'Informe o WhatsApp do cliente.' });
+  if (req.business.wa_notify_return === false) return res.status(400).json({ error: 'O lembrete de retorno está desativado em Integrações.' });
+  try {
+    await sendWhatsApp(req.business, phone, `Olá ${name || 'cliente'}! Aqui é da ${req.business.name} — faz tempo que você não pede gás. Precisando de um botijão?`);
+    res.json({ ok: true, message: 'Lembrete enviado no WhatsApp.' });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ---------- Cobrança Pix do gateway (dono) ----------
+app.get('/api/owner/gateway/charges', authOwner, async (req, res) => {
+  const refKind = String(req.query.ref_kind || '');
+  const refId = String(req.query.ref_id || '');
+  if (refKind !== 'order' || !refId) return res.status(400).json({ error: 'Informe o pedido (ref_kind=order e ref_id).' });
+  const list = await store.gatewayChargesForRef(req.business.id, refKind, refId);
+  res.json({ charges: list.map((g) => ({ id: g.id, gateway: g.gateway, charge_id: g.charge_id, amount_cents: g.amount_cents, status: g.status, qrCodeImage: g.qr_code_image || '', pixCopyPaste: g.pix_copy_paste || '', created_at: g.created_at })) });
+});
+app.post('/api/owner/gateway/pix', authOwner, async (req, res) => {
+  const biz = req.business;
+  const orderId = String(req.body.orderId || req.body.id || '');
+  const gateway = String(req.body.gateway || '');
+  const order = await store.get('gas_orders', orderId);
+  if (!order || order.business_id !== biz.id) return res.status(404).json({ error: 'Pedido não encontrado.' });
+  if (order.status === 'cancelled') return res.status(400).json({ error: 'Pedido cancelado não pode ser cobrado.' });
+  if (order.payment_status === 'paid') return res.status(400).json({ error: 'Este pedido já está pago.' });
+  const amountCents = Number(order.total_cents) || 0;
+  if (!amountCents) return res.status(400).json({ error: 'O valor é R$ 0,00 — não há o que cobrar via Pix.' });
+  if (gateway && !['asaas', 'mercadopago'].includes(gateway)) return res.status(400).json({ error: 'Escolha Asaas ou Mercado Pago.' });
+  if (gateway === 'asaas' && !(biz.asaas_enabled && biz.asaas_api_key)) return res.status(400).json({ error: 'Pagamento via Asaas não está ativo. Ative em Integrações.' });
+  if (gateway === 'mercadopago' && !(biz.mp_enabled && biz.mp_access_token)) return res.status(400).json({ error: 'Pagamento via Mercado Pago não está ativo. Ative em Integrações.' });
+  if (!gateway && !gatewayPixEnabled(biz)) return res.status(400).json({ error: 'Nenhum gateway ativo. Ative Asaas ou Mercado Pago em Integrações.' });
+  try {
+    const pix = await createGatewayPix(biz, 'order', order.id, amountCents, `Pedido #${order.number} — ${biz.name}`, order.customer_name, order.customer_phone, '', gateway, req);
+    const saved = await store.create('gas_gateway_charges', {
+      id: store.uid('gw'), business_id: biz.id, gateway: pix.gateway, charge_id: pix.chargeId,
+      ref_kind: 'order', ref_id: order.id, amount_cents: amountCents, status: 'pendente',
+      qr_code_image: pix.qrCodeImage || '', pix_copy_paste: pix.pixCopyPaste || '', created_at: new Date().toISOString(),
+    });
+    res.status(201).json({ ...pix, id: saved.id, amount_cents: amountCents, status: 'pendente' });
+  } catch (e) {
+    // Nunca registra a chave: só o gateway e a mensagem do provedor.
+    console.error(`[gateway ${gateway || 'auto'}]`, e.message);
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ---------- Webhooks dos gateways (sem login; validados no provedor) ----------
+// O corpo do webhook nunca é confiado sozinho: o pagamento só é
+// confirmado depois de consultar o Asaas / Mercado Pago com a chave da
+// revenda. Sem chave da revenda, o webhook não confirma nada.
+app.post('/api/webhooks/asaas', async (req, res) => {
+  try {
+    const payment = req.body && req.body.payment;
+    const event = req.body && req.body.event;
+    if (!payment || !payment.id) return res.json({ ok: true });
+    if (!['PAYMENT_RECEIVED', 'PAYMENT_CONFIRMED'].includes(event) && !['RECEIVED', 'CONFIRMED'].includes(payment.status)) return res.json({ ok: true });
+    const ref = parseGatewayRef(payment.externalReference);
+    if (!ref || ref.kind !== 'order') return res.json({ ok: true });
+    const target = await store.get('gas_orders', ref.id);
+    if (!target) return res.json({ ok: true });
+    const biz = await store.getBusinessById(target.business_id);
+    if (!biz || !biz.asaas_api_key) return res.json({ ok: true });
+    const confirmed = await asaasFetch(biz, `/payments/${payment.id}`);
+    if (!['RECEIVED', 'CONFIRMED'].includes(confirmed.status)) return res.json({ ok: true });
+    await confirmGatewayPayment(biz, ref.kind, ref.id);
+    res.json({ ok: true });
+  } catch (e) { console.error('[webhook asaas]', e.message); res.json({ ok: true }); }
+});
+app.post('/api/webhooks/mercadopago', async (req, res) => {
+  try {
+    const paymentId = (req.body && req.body.data && req.body.data.id) || (req.body && req.body.id);
+    if (!paymentId) return res.json({ ok: true });
+    // O token da revenda só é conhecido pelo external_reference — o MP
+    // envia o id e o servidor tenta cada revenda com gateway ativo.
+    const businesses = await store.listBusinesses();
+    for (const biz of businesses) {
+      if (!biz.mp_enabled || !biz.mp_access_token) continue;
+      let payment;
+      try { payment = await mpFetch(biz, `/v1/payments/${paymentId}`); } catch { continue; }
+      const ref = parseGatewayRef(payment.external_reference);
+      if (!ref || ref.kind !== 'order') continue;
+      const target = await store.get('gas_orders', ref.id);
+      if (!target || target.business_id !== biz.id) continue;
+      if (payment.status !== 'approved') continue;
+      await confirmGatewayPayment(biz, ref.kind, ref.id);
+      break;
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error('[webhook mp]', e.message); res.json({ ok: true }); }
+});
+
+// ---------- Cupons de desconto (dono) ----------
+app.get('/api/owner/coupons', authOwner, async (req, res) => {
+  const coupons = await store.listSafe('gas_coupons', req.business.id);
+  res.json({ coupons: coupons.map(publicCoupon) });
+});
+app.post('/api/owner/coupons', authOwner, async (req, res) => {
+  const { patch, error } = parseCouponBody(req.body);
+  if (error) return res.status(400).json({ error });
+  const existing = await store.listSafe('gas_coupons', req.business.id);
+  if (existing.some((c) => normalizeCouponCode(c.code) === patch.code)) {
+    return res.status(409).json({ error: `Já existe um cupom com o código "${patch.code}".` });
+  }
+  const coupon = {
+    id: store.uid('cpn'), business_id: req.business.id,
+    active: true, created_at: new Date().toISOString(), ...patch,
+  };
+  await store.create('gas_coupons', coupon);
+  res.status(201).json({ coupon: publicCoupon(coupon) });
+});
+app.put('/api/owner/coupons/:id', authOwner, async (req, res) => {
+  const cur = await store.get('gas_coupons', req.params.id);
+  if (!cur || cur.business_id !== req.business.id) return res.status(404).json({ error: 'Cupom não encontrado.' });
+  const { patch, error } = parseCouponBody({ ...cur, ...req.body });
+  if (error) return res.status(400).json({ error });
+  const existing = await store.listSafe('gas_coupons', req.business.id);
+  if (existing.some((c) => c.id !== cur.id && normalizeCouponCode(c.code) === patch.code)) {
+    return res.status(409).json({ error: `Já existe um cupom com o código "${patch.code}".` });
+  }
+  res.json({ coupon: publicCoupon(await store.update('gas_coupons', cur.id, patch)) });
+});
+app.delete('/api/owner/coupons/:id', authOwner, async (req, res) => {
+  const cur = await store.get('gas_coupons', req.params.id);
+  if (!cur || cur.business_id !== req.business.id) return res.status(404).json({ error: 'Cupom não encontrado.' });
+  await store.remove('gas_coupons', cur.id);
+  res.json({ ok: true });
+});
+
+// ---------- Relatórios (dono) ----------
+// Contagem honesta, igual ao Financeiro: pedido cancelado NÃO entra em
+// vendas nem no ticket médio; os valores são líquidos (total_cents já
+// vem com o desconto do cupom — o Financeiro lança o mesmo valor).
+// A data do pedido é a data em que ele foi feito (created_at), no fuso
+// de São Paulo. Tudo é filtrado por business_id do token.
+function spDateParts(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: BIZ_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  return {
+    date: `${get('year')}-${get('month')}-${get('day')}`,
+    date_br: `${get('day')}/${get('month')}/${get('year')}`,
+    hour: Number(get('hour')),
+    time: `${get('hour')}:${get('minute')}`,
+  };
+}
+function isValidDateStr(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false;
+  const [y, m, d] = String(s).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+function addDaysStr(dateStr, days) {
+  const dt = new Date(`${dateStr}T12:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+function parseReportQuery(req) {
+  const today = spDateParts(new Date().toISOString()).date;
+  const to = String(req.query.to || today).trim();
+  const from = String(req.query.from || addDaysStr(today, -29)).trim();
+  if (!isValidDateStr(from) || !isValidDateStr(to)) return { error: 'Período inválido — use datas no formato AAAA-MM-DD.' };
+  if (from > to) return { error: 'A data inicial não pode ser depois da data final.' };
+  const days = Math.round((Date.parse(`${to}T12:00:00Z`) - Date.parse(`${from}T12:00:00Z`)) / 86400000) + 1;
+  if (days > 366) return { error: 'O período pode ter no máximo 366 dias.' };
+  const inactiveDays = req.query.inactiveDays === undefined ? 30 : parseInt(req.query.inactiveDays, 10);
+  if (Number.isNaN(inactiveDays) || inactiveDays < 1 || inactiveDays > 365) {
+    return { error: 'Dias sem pedir precisa ser de 1 a 365.' };
+  }
+  return { from, to, inactiveDays };
+}
+async function buildReport(businessId, from, to, inactiveDays) {
+  const orders = await store.listSafe('gas_orders', businessId);
+  const items = await store.listSafe('gas_order_items', businessId);
+  const drivers = await store.listSafe('gas_drivers', businessId);
+  const byOrder = {};
+  for (const it of items) (byOrder[it.order_id] = byOrder[it.order_id] || []).push(it);
+  const inPeriod = (o) => {
+    const p = spDateParts(o.created_at);
+    return p && p.date >= from && p.date <= to;
+  };
+  const valid = orders.filter((o) => inPeriod(o) && o.status !== 'cancelled');
+  const cancelledCount = orders.filter((o) => inPeriod(o) && o.status === 'cancelled').length;
+  const totalCents = valid.reduce((s, o) => s + (Number(o.total_cents) || 0), 0);
+  const paidCents = valid.filter((o) => o.payment_status === 'paid').reduce((s, o) => s + (Number(o.total_cents) || 0), 0);
+  const byType = { delivery: 0, pickup: 0 };
+  for (const o of valid) if (byType[o.type] !== undefined) byType[o.type] += 1;
+  const byStatus = {};
+  for (const o of valid) byStatus[o.status] = (byStatus[o.status] || 0) + 1;
+  const topMap = {};
+  for (const o of valid) {
+    for (const it of byOrder[o.id] || []) {
+      const key = it.product_id ? `prod:${it.product_id}` : `name:${it.name}`;
+      if (!topMap[key]) topMap[key] = { name: it.name, quantity: 0, total_cents: 0 };
+      topMap[key].quantity += Number(it.quantity) || 0;
+      topMap[key].total_cents += Number(it.line_total_cents) || 0;
+    }
+  }
+  const topItems = Object.values(topMap)
+    .map((t) => ({ ...t, avg_unit_cents: t.quantity ? Math.round(t.total_cents / t.quantity) : 0 }))
+    .sort((a, b) => (b.quantity - a.quantity) || (b.total_cents - a.total_cents) || a.name.localeCompare(b.name, 'pt-BR'));
+  const driverById = Object.fromEntries(drivers.map((d) => [d.id, d]));
+  const driverMap = {};
+  for (const o of valid) {
+    if (!o.driver_id) continue;
+    const d = driverById[o.driver_id];
+    const key = o.driver_id;
+    if (!driverMap[key]) driverMap[key] = { driver_id: key, name: d ? d.name : 'Sem nome', orders: 0, done: 0, total_cents: 0 };
+    driverMap[key].orders += 1;
+    if (o.status === 'done') driverMap[key].done += 1;
+    driverMap[key].total_cents += Number(o.total_cents) || 0;
+  }
+  const byDriver = Object.values(driverMap).sort((a, b) => b.orders - a.orders);
+  const peakHours = Array.from({ length: 24 }, (_, hour) => ({ hour, orders: 0 }));
+  for (const o of valid) {
+    const p = spDateParts(o.created_at);
+    if (p) peakHours[p.hour].orders += 1;
+  }
+  const today = spDateParts(new Date().toISOString()).date;
+  const custMap = {};
+  for (const o of orders) {
+    if (o.status === 'cancelled') continue;
+    const key = o.customer_phone;
+    if (!custMap[key]) custMap[key] = { name: o.customer_name, phone: key, orders: 0, total_paid_cents: 0, last_order_at: '' };
+    custMap[key].orders += 1;
+    if (o.payment_status === 'paid') custMap[key].total_paid_cents += Number(o.total_cents) || 0;
+    if (String(o.created_at) > String(custMap[key].last_order_at)) {
+      custMap[key].last_order_at = o.created_at;
+      custMap[key].name = o.customer_name;
+    }
+  }
+  const inactiveCustomers = Object.values(custMap).map((c) => {
+    const last = spDateParts(c.last_order_at);
+    const daysSince = last ? Math.round((Date.parse(`${today}T12:00:00Z`) - Date.parse(`${last.date}T12:00:00Z`)) / 86400000) : null;
+    return { ...c, last_order_date: last ? last.date : '', last_order_date_br: last ? last.date_br : '', days_since_last_order: daysSince };
+  }).filter((c) => c.days_since_last_order !== null && c.days_since_last_order > inactiveDays)
+    .sort((a, b) => b.days_since_last_order - a.days_since_last_order);
+  const ordersOut = [...valid].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at))).map((o) => {
+    const p = spDateParts(o.created_at);
+    return {
+      number: o.number, date: p ? p.date : '', date_br: p ? p.date_br : '', time: p ? p.time : '',
+      customer_name: o.customer_name, customer_phone: o.customer_phone,
+      type: o.type, status: o.status, payment_method: o.payment_method, payment_status: o.payment_status,
+      subtotal_cents: Number(o.subtotal_cents) || 0,
+      discount_cents: Number(o.discount_cents) || 0,
+      delivery_fee_cents: Number(o.delivery_fee_cents) || 0,
+      total_cents: Number(o.total_cents) || 0,
+      coupon_code: o.coupon_code || '',
+      driver_name: (driverById[o.driver_id] || {}).name || '',
+      items_summary: (byOrder[o.id] || []).map((i) => `${i.quantity}× ${i.name}`).join('; '),
+    };
+  });
+  return {
+    period: { from, to, inactive_days: inactiveDays },
+    summary: {
+      orders_count: valid.length,
+      cancelled_count: cancelledCount,
+      total_cents: totalCents,
+      paid_cents: paidCents,
+      avg_ticket_cents: valid.length ? Math.round(totalCents / valid.length) : 0,
+      discount_cents: valid.reduce((s, o) => s + (Number(o.discount_cents) || 0), 0),
+      delivery_fee_cents: valid.reduce((s, o) => s + (Number(o.delivery_fee_cents) || 0), 0),
+      by_type: byType,
+      by_status: byStatus,
+    },
+    top_items: topItems,
+    by_driver: byDriver,
+    peak_hours: peakHours,
+    inactive_customers: inactiveCustomers,
+    orders: ordersOut,
+  };
+}
+app.get('/api/owner/reports', authOwner, async (req, res) => {
+  const q = parseReportQuery(req);
+  if (q.error) return res.status(400).json({ error: q.error });
+  res.json(await buildReport(req.business.id, q.from, q.to, q.inactiveDays));
+});
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function csvRes(res, filename, header, rows) {
+  const lines = [header.map(csvCell).join(';'), ...rows.map((r) => r.map(csvCell).join(';'))];
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(`\ufeff${lines.join('\n')}`);
+}
+app.get('/api/owner/reports/export.csv', authOwner, async (req, res) => {
+  const q = parseReportQuery(req);
+  if (q.error) return res.status(400).json({ error: q.error });
+  const r = await buildReport(req.business.id, q.from, q.to, q.inactiveDays);
+  const type = String(req.query.type || 'orders');
+  if (type === 'top_items') {
+    return csvRes(res, 'relatorio-mais-vendidos.csv',
+      ['Produto', 'Quantidade', 'Total (R$)', 'Preço médio (R$)'],
+      r.top_items.map((t) => [t.name, t.quantity, (t.total_cents / 100).toFixed(2).replace('.', ','), (t.avg_unit_cents / 100).toFixed(2).replace('.', ',')]));
+  }
+  if (type === 'inactive') {
+    return csvRes(res, 'relatorio-clientes-inativos.csv',
+      ['Cliente', 'WhatsApp', 'Pedidos', 'Total pago (R$)', 'Último pedido', 'Dias sem pedir'],
+      r.inactive_customers.map((c) => [c.name, c.phone, c.orders, (c.total_paid_cents / 100).toFixed(2).replace('.', ','), c.last_order_date_br, c.days_since_last_order]));
+  }
+  if (type === 'drivers') {
+    return csvRes(res, 'relatorio-entregadores.csv',
+      ['Entregador', 'Pedidos', 'Concluídos', 'Total (R$)'],
+      r.by_driver.map((d) => [d.name, d.orders, d.done, (d.total_cents / 100).toFixed(2).replace('.', ',')]));
+  }
+  return csvRes(res, 'relatorio-pedidos.csv',
+    ['Pedido', 'Data', 'Hora', 'Cliente', 'WhatsApp', 'Tipo', 'Status', 'Pagamento', 'Situação', 'Subtotal (R$)', 'Desconto (R$)', 'Taxa (R$)', 'Total (R$)', 'Cupom', 'Entregador', 'Itens'],
+    r.orders.map((o) => [o.number, o.date_br, o.time, o.customer_name, o.customer_phone, o.type === 'delivery' ? 'Entrega' : 'Retirada', o.status, o.payment_method, o.payment_status, (o.subtotal_cents / 100).toFixed(2).replace('.', ','), (o.discount_cents / 100).toFixed(2).replace('.', ','), (o.delivery_fee_cents / 100).toFixed(2).replace('.', ','), (o.total_cents / 100).toFixed(2).replace('.', ','), o.coupon_code, o.driver_name, o.items_summary]));
+});
+
+// ---------- Importação de estoque por planilha ----------
+// Colunas aceitas (primeira linha). Produto, Cheios e Vazios são as
+// principais; Estoque mínimo é opcional. A importação só atualiza
+// produtos que já existem (comparação por nome, sem diferenciar
+// maiúscula/minúscula nem acentos) — nada é apagado e nenhum produto
+// novo é criado. A aplicação só acontece depois da prévia confirmada.
+function normText(v) {
+  return String(v == null ? '' : v).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
+}
+const STOCK_COLS = {
+  name: ['produto', 'item', 'nome'],
+  stockFull: ['cheios', 'botijoes cheios', 'botijões cheios', 'quantidade cheios', 'estoque cheios'],
+  stockEmpty: ['vazios', 'vasilhames vazios', 'quantidade vazios', 'estoque vazios'],
+  minStock: ['estoque minimo', 'estoque min', 'minimo', 'min'],
+};
+function parseSheetNumber(v) {
+  if (v == null || v === '') return NaN;
+  if (typeof v === 'number') return v;
+  const s = String(v).replace(/R\$\s*/i, '').trim().replace(',', '.').replace(/[^0-9.\-]/g, '');
+  return s === '' || s === '-' || s === '.' ? NaN : parseFloat(s);
+}
+function parseStockSheet(buffer) {
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  if (!ws) return { error: 'A planilha não tem nenhuma aba.' };
+  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null, raw: true });
+  if (!aoa.length) return { error: 'A planilha está vazia.' };
+  let headerIdx = -1; let colIdx = null;
+  for (let i = 0; i < Math.min(aoa.length, 5); i++) {
+    const cells = (aoa[i] || []).map((c) => normText(c));
+    const idx = {};
+    for (const [key, aliases] of Object.entries(STOCK_COLS)) idx[key] = cells.findIndex((c) => aliases.includes(c));
+    if (idx.name >= 0 && (idx.stockFull >= 0 || idx.stockEmpty >= 0)) { headerIdx = i; colIdx = idx; break; }
+  }
+  if (headerIdx < 0) return { error: 'Não encontrei as colunas esperadas. A primeira linha precisa ter pelo menos "Produto" e "Cheios" ou "Vazios" (opcional: "Estoque mínimo").' };
+  const rows = []; const seen = new Set();
+  for (let r = headerIdx + 1; r < aoa.length; r++) {
+    const line = aoa[r] || [];
+    if (line.every((c) => c == null || String(c).trim() === '')) continue;
+    const name = String(line[colIdx.name] == null ? '' : line[colIdx.name]).trim();
+    if (!name) continue;
+    const key = normText(name);
+    if (seen.has(key)) { rows.push({ name, invalid: true, message: 'Produto repetido na planilha — só a primeira linha será aplicada.' }); continue; }
+    seen.add(key);
+    const row = { name };
+    if (colIdx.stockFull >= 0) {
+      const v = parseSheetNumber(line[colIdx.stockFull]);
+      if (Number.isNaN(v) || v < 0) { rows.push({ name, invalid: true, message: 'Quantidade de cheios inválida — informe um número maior ou igual a zero.' }); continue; }
+      row.stockFull = Math.floor(v);
+    }
+    if (colIdx.stockEmpty >= 0) {
+      const v = parseSheetNumber(line[colIdx.stockEmpty]);
+      if (Number.isNaN(v) || v < 0) { rows.push({ name, invalid: true, message: 'Quantidade de vazios inválida — informe um número maior ou igual a zero.' }); continue; }
+      row.stockEmpty = Math.floor(v);
+    }
+    if (colIdx.minStock >= 0) {
+      const min = parseSheetNumber(line[colIdx.minStock]);
+      if (!Number.isNaN(min) && min >= 0) row.minStock = Math.floor(min);
+    }
+    rows.push(row);
+  }
+  return { rows };
+}
+app.get('/api/owner/stock/template', authOwner, async (req, res) => {
+  const products = await store.listSafe('gas_products', req.business.id);
+  const aoa = [['Produto', 'Cheios', 'Vazios', 'Estoque mínimo']];
+  for (const p of products) aoa.push([p.name, Number(p.stock_full) || 0, Number(p.stock_empty) || 0, Number(p.min_stock) || 0]);
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{ wch: 28 }, { wch: 10 }, { wch: 10 }, { wch: 16 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Estoque');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', 'attachment; filename="modelo-estoque.xlsx"');
+  res.send(buf);
+});
+app.post('/api/owner/stock/import/preview', authOwner, sheetUpload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Escolha um arquivo .xlsx, .xls ou .csv.' });
+  let parsed;
+  try { parsed = parseStockSheet(req.file.buffer); } catch (e) {
+    return res.status(400).json({ error: 'Não consegui ler essa planilha. Verifique se o arquivo não está corrompido e tente de novo.' });
+  }
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  if (!parsed.rows.length) return res.status(400).json({ error: 'A planilha não tem linhas de produtos para importar.' });
+  const products = await store.listSafe('gas_products', req.business.id);
+  const byName = new Map(products.map((p) => [normText(p.name), p]));
+  const rows = parsed.rows.map((r) => {
+    if (r.invalid) return { name: r.name, status: 'invalid', message: r.message, stockFull: null, stockEmpty: null, minStock: null };
+    const cur = byName.get(normText(r.name));
+    if (!cur) return { name: r.name, status: 'not_found', message: 'Produto não encontrado — não será aplicado nem criado.', stockFull: r.stockFull ?? null, stockEmpty: r.stockEmpty ?? null, minStock: r.minStock ?? null };
+    return {
+      name: r.name, status: 'ok', itemId: cur.id,
+      currentFull: Number(cur.stock_full) || 0, currentEmpty: Number(cur.stock_empty) || 0, currentMin: Number(cur.min_stock) || 0,
+      stockFull: r.stockFull ?? null, stockEmpty: r.stockEmpty ?? null, minStock: r.minStock ?? null,
+    };
+  });
+  res.json({ rows, summary: {
+    ok: rows.filter((r) => r.status === 'ok').length,
+    notFound: rows.filter((r) => r.status === 'not_found').length,
+    invalid: rows.filter((r) => r.status === 'invalid').length,
+  } });
+});
+app.post('/api/owner/stock/import/apply', authOwner, async (req, res) => {
+  const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
+  if (!rows.length) return res.status(400).json({ error: 'Nenhuma linha para aplicar.' });
+  let applied = 0;
+  for (const r of rows) {
+    if (!r.itemId) continue;
+    const cur = await store.get('gas_products', r.itemId);
+    if (!cur || cur.business_id !== req.business.id) continue;
+    const patch = {};
+    if (r.stockFull !== undefined && r.stockFull !== null) {
+      const v = parseInt(r.stockFull, 10);
+      if (Number.isNaN(v) || v < 0) continue;
+      patch.stock_full = v;
+    }
+    if (r.stockEmpty !== undefined && r.stockEmpty !== null) {
+      const v = parseInt(r.stockEmpty, 10);
+      if (Number.isNaN(v) || v < 0) continue;
+      patch.stock_empty = v;
+    }
+    if (r.minStock !== undefined && r.minStock !== null) patch.min_stock = Math.max(0, parseInt(r.minStock, 10) || 0);
+    if (Object.keys(patch).length) { await store.update('gas_products', cur.id, patch); applied += 1; }
+  }
+  res.json({ ok: true, applied });
 });
 
 // ---------- Clientes (dono): agregado por telefone, cancelados fora ----------
@@ -1054,6 +2016,7 @@ app.get('*', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.h
 app.use((err, _req, res, _next) => {
   console.error('error:', err && err.message ? err.message : err);
   if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'Arquivo maior que o limite permitido.' });
+  if (err.code === 'LIMIT_UNEXPECTED_FILE') return res.status(400).json({ error: 'Campo de arquivo inválido.' });
   const status = err.status || 500;
   res.status(status).json({ error: err.message || 'Erro interno do servidor.' });
 });
@@ -1063,6 +2026,12 @@ async function start() {
   const seed = await store.seedIfEmpty(bcrypt);
   if (seed) {
     console.log(`[seed] revendas criadas: ${seed.seeded.join(', ')} — login da conta seed ${seed.loginEnabled ? 'habilitado (DEFAULT_PASSWORD definida)' : 'DESABILITADO (defina DEFAULT_PASSWORD no Render antes do primeiro uso)'}`);
+  }
+  // Backfill do catálogo padrão: revendas já cadastradas que ainda não
+  // têm nenhum produto ganham P13, P45 e água (inativos, para ativar).
+  for (const b of await store.listBusinesses()) {
+    const n = await seedDefaultProducts(b.id);
+    if (n) console.log(`[seed] catálogo padrão criado para ${b.slug} (${n} produtos inativos)`);
   }
   // Reparo do login da conta demo: se o primeiro boot aconteceu sem
   // DEFAULT_PASSWORD, o seed criou a demo com password_hash vazio (login

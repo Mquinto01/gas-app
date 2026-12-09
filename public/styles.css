@@ -3,7 +3,8 @@
    o app aplica a cor da revenda na variável --red ao abrir a vitrine.
    A vitrine do cliente é sempre escura (body.dark-store): fundo
    #171412, cartões #221e1b, destaque vermelho mais claro #f87171.
-   O painel do dono e as demais telas continuam claras. */
+   O cadastro (#cadastrar) e o Master (#master) usam o mesmo tema escuro.
+   O painel do dono e a página inicial neutra continuam claros. */
 :root {
   --red: #dc2626;
   --red-dark: #b91c1c;
@@ -180,9 +181,10 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 }
 
 /* ---------- Vitrine do cliente: sempre escura ---------- */
-/* Só a vitrine (#pedir-<slug>) usa este tema: o app coloca a classe
-   dark-store no <body> ao abrir a loja e tira ao sair dela. A cor da
-   revenda altera SÓ o destaque (--red/--red-dark), nunca o fundo. */
+/* A vitrine (#pedir-<slug>), o cadastro (#cadastrar) e o Master
+   (#master) usam este tema: o app coloca a classe dark-store no <body>
+   ao abrir essas telas e tira ao sair delas. A cor da revenda altera
+   SÓ o destaque (--red/--red-dark), nunca o fundo. */
 body.dark-store {
   --bg: #171412;
   --card: #221e1b;
@@ -218,6 +220,18 @@ body.dark-store .linkbox { background: #2a2521; }
 body.dark-store .low { color: #f87171; }
 body.dark-store .hero { background: linear-gradient(135deg, #450a0a 0%, var(--red-dark) 55%, #7f1d1d 100%); }
 body.dark-store .hero::after { background: linear-gradient(to top, rgba(0,0,0,.6), rgba(0,0,0,.1) 60%, rgba(0,0,0,0)); }
+/* Alertas e selos de status (usados no cadastro e no Master) também
+   escuros, sem fundo claro restante nessas telas. */
+body.dark-store .alert.warn { background: #3d2c10; color: #fcd34d; border-color: #6b4d16; }
+body.dark-store .alert.err { background: #3d1418; color: #fda4af; border-color: #6b2230; }
+body.dark-store .alert.ok { background: #12291a; color: #86efac; border-color: #1f4d2e; }
+body.dark-store .alert.info { background: #12233d; color: #93c5fd; border-color: #1e3a5f; }
+body.dark-store .status.received { background: #12233d; color: #93c5fd; }
+body.dark-store .status.preparing { background: #3d2c10; color: #fcd34d; }
+body.dark-store .status.ready, body.dark-store .status.done { background: #12291a; color: #86efac; }
+body.dark-store .status.out { background: #241a33; color: #c4b5fd; }
+body.dark-store .status.cancelled { background: #3d1418; color: #fda4af; }
+body.dark-store .status.scheduled { background: #3d2c10; color: #fcd34d; border-color: #6b4d16; }
 
 /* ---------- Cartão de produto do painel do dono ---------- */
 /* Nome e descrição usam a largura toda em cima; os dois preços ficam

@@ -251,6 +251,7 @@ function renderNeutral() {
 
 // ---------- Cadastro de revenda ----------
 function renderRegister() {
+  document.body.classList.add('dark-store'); // cadastro também é escuro, como a vitrine
   currentSlug = null; storefront = null;
   topnav.innerHTML = `<a class="btn ghost small" href="#">Voltar</a>`;
   app.innerHTML = `
@@ -1578,6 +1579,7 @@ async function renderOwnerSettings(body, biz) {
 
 // ---------- Master ----------
 async function renderMaster() {
+  document.body.classList.add('dark-store'); // Master também é escuro, como a vitrine
   topnav.innerHTML = '';
   let status;
   try { status = await api('/api/master/status'); } catch { status = { setupDone: false }; }

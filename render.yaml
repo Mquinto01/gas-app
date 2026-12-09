@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: gas-app
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      # Senha inicial da conta seed (Revenda Demo).
+      # SEM VALOR AQUI DE PROPÓSITO: defina no painel do Render
+      # (Environment) antes do primeiro uso. Sem ela, a conta seed
+      # é criada com login desabilitado — cadastre uma conta nova
+      # ou defina a variável e reinicie o serviço com o banco vazio.
+      - key: DEFAULT_PASSWORD
+        sync: false
+      # NÃO declare o banco aqui: o DATABASE_URL é ligado manualmente
+      # ao Postgres barbearia-db já existente (compartilhado com os
+      # outros apps; a conta só permite um banco grátis).
+      # No painel: Environment → Add variable → DATABASE_URL com a
+      # string de conexão INTERNA do barbearia-db.

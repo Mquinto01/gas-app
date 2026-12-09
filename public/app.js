@@ -248,6 +248,105 @@ function route() {
 }
 window.addEventListener('hashchange', route);
 
+// ---------- Instalar o app (PWA) ----------
+// O app é instalável pelo navegador (não é APK de verdade): instalar
+// cria um atalho com a logo na tela inicial. A cada acesso à vitrine,
+// se o app ainda não estiver instalado, o banner pergunta se quer
+// instalar. "Agora não" esconde só naquela visita (sessionStorage) —
+// na próxima volta a aparecer. O botão "Instalar" usa o prompt nativo
+// do Chrome (beforeinstallprompt); quando ele não existe (iOS Safari,
+// navegador dentro do WhatsApp etc.), o banner mostra o passo a passo
+// manual para instalar pela tela do navegador.
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault(); // seguramos o prompt para o botão "Instalar"
+  deferredInstallPrompt = e;
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  hideInstallBanner();
+});
+function isStandaloneApp() {
+  return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || window.navigator.standalone === true;
+}
+function isInAppBrowser() {
+  return /FBAN|FBAV|Instagram|WhatsApp|Line|Twitter|Telegram/i.test(navigator.userAgent || '');
+}
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent || '')
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function installDismissedThisVisit() {
+  try { return sessionStorage.getItem('gasInstallDismissed') === '1'; } catch { return false; }
+}
+function dismissInstallThisVisit() {
+  try { sessionStorage.setItem('gasInstallDismissed', '1'); } catch { /* ignora */ }
+}
+function shouldShowInstallBanner() {
+  return !isStandaloneApp() && !installDismissedThisVisit();
+}
+function hideInstallBanner() {
+  const banner = $('#install-banner');
+  if (banner) banner.remove();
+}
+function installStepsText() {
+  if (isInAppBrowser()) return 'Você está no navegador do WhatsApp — toque nos três pontinhos e escolha "Abrir no Chrome" (ou "Abrir no navegador"). Depois volte aqui e toque em Instalar.';
+  if (isIOS()) return 'No Safari: toque em Compartilhar (o quadrado com a seta para cima) e depois em "Adicionar à Tela de Início".';
+  return 'No Chrome: toque no menu ⋮ e depois em "Adicionar à tela inicial".';
+}
+function installBannerHtml() {
+  return `<div class="install-banner" id="install-banner">
+    <img src="/icons/icon.svg" alt="" width="44" height="44">
+    <div class="ib-text">
+      <strong>📲 Instalar o app na tela inicial</strong>
+      <p>Peça o gás mais rápido, sem abrir o navegador — o atalho fica com a logo na sua tela.</p>
+      <p class="ib-steps" id="install-steps" hidden></p>
+    </div>
+    <div class="ib-btns">
+      <button class="btn" id="btn-install-app" type="button">Instalar</button>
+      <button class="btn ghost" id="btn-install-later" type="button">Agora não</button>
+    </div>
+  </div>`;
+}
+function wireInstallBanner() {
+  const banner = $('#install-banner');
+  if (!banner) return;
+  const btnInstall = banner.querySelector('#btn-install-app');
+  const steps = banner.querySelector('#install-steps');
+  btnInstall.addEventListener('click', async () => {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      try { await deferredInstallPrompt.userChoice; } catch { /* ignora */ }
+      deferredInstallPrompt = null;
+      hideInstallBanner();
+      dismissInstallThisVisit();
+      return;
+    }
+    if (!steps.hidden) { // passo a passo já mostrado; o botão virou "Entendi"
+      hideInstallBanner();
+      dismissInstallThisVisit();
+      return;
+    }
+    // Sem prompt nativo (iOS Safari, navegador do WhatsApp etc.):
+    // mostra o passo a passo manual dentro do próprio banner.
+    steps.textContent = installStepsText();
+    steps.hidden = false;
+    btnInstall.textContent = 'Entendi';
+  });
+  banner.querySelector('#btn-install-later').addEventListener('click', () => {
+    hideInstallBanner();
+    dismissInstallThisVisit();
+  });
+}
+// Registra o service worker (só em http/https; em file:// falha e o
+// erro é ignorado — o app continua funcionando sem ele).
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+
 // ---------- Página inicial neutra ----------
 // Landing para novas revendas se cadastrarem. NÃO lista revendas e não
 // tem campo de link do cliente: o cliente sempre chega pelo link da
@@ -448,6 +547,7 @@ async function renderStorefront(slug) {
   $('#btn-exit-store').addEventListener('click', () => { location.hash = ''; });
   app.innerHTML = `
     ${closedBanner}
+    ${shouldShowInstallBanner() ? installBannerHtml() : ''}
     <div class="hero ${b.hero_url ? 'has-photo' : ''}" ${b.hero_url ? `style="background-image:url('${esc(b.hero_url)}')"` : ''}>
       <div class="hero-inner">
         <h1>${esc(b.name)}</h1>
@@ -479,6 +579,7 @@ async function renderStorefront(slug) {
     <div id="cart-bar-slot"></div>
     <p class="footer-note">Pedidos da ${esc(b.name)} — pague por Pix ou na entrega</p>`;
   tapCounter($('#store-head'), 5, () => { forceOwnerLogin = true; location.hash = `#gestao-${slug}`; });
+  wireInstallBanner();
   renderCartBar();
 }
 function productCard(p) {

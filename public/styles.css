@@ -311,3 +311,18 @@ body.dark-store .pill { background: rgba(0,0,0,.38); color: #f5efe8; border: 1px
   .ticket .tk-total { font-weight: 700; font-size: 14px; }
   .ticket .tk-small { font-size: 11px; }
 }
+
+/* Banner "Instalar o app" (PWA) na vitrine do cliente. Só aparece na
+   vitrine (tema escuro), por isso as cores são fixas escuras. */
+.install-banner { display: flex; gap: 12px; align-items: center; background: #2a211c; border: 1px solid var(--red); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 16px; box-shadow: var(--shadow); }
+.install-banner img { width: 44px; height: 44px; border-radius: 10px; flex: 0 0 auto; }
+.install-banner .ib-text { flex: 1; min-width: 0; color: #f5efe8; }
+.install-banner .ib-text strong { display: block; }
+.install-banner .ib-text p { margin: 2px 0 0; font-size: 13px; color: #d8c9b8; }
+.install-banner .ib-steps { background: rgba(0,0,0,.35); border-radius: 8px; padding: 8px 10px; margin-top: 8px !important; color: #fde68a !important; font-weight: 600; }
+.install-banner .ib-btns { display: flex; gap: 8px; flex: 0 0 auto; }
+@media (max-width: 560px) {
+  .install-banner { flex-wrap: wrap; }
+  .install-banner .ib-btns { width: 100%; }
+  .install-banner .ib-btns .btn { flex: 1; }
+}

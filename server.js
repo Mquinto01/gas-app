@@ -28,7 +28,18 @@ fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+  setHeaders(res, filePath) {
+    // PWA: o manifesto precisa do content-type certo para o navegador
+    // aceitar a instalação; o service worker precisa do cabeçalho de
+    // escopo e nunca pode ficar em cache (senão a atualização trava).
+    if (filePath.endsWith('manifest.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
+    if (filePath.endsWith('/sw.js')) {
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Cache-Control', 'no-store');
+    }
+  },
+}));
 
 // Segurança: um erro numa rota async não pode derrubar o processo.
 // No Express 4, uma promise rejeitada dentro de um handler async NÃO

@@ -1,7 +1,9 @@
 /* Tema claro travado, vermelho (#dc2626) por padrão.
    Cada revenda pode definir a própria cor de destaque em Ajustes:
    o app aplica a cor da revenda na variável --red ao abrir a vitrine.
-   Sem modo escuro automático: as cores são fixas nos dois temas. */
+   A vitrine do cliente é sempre escura (body.dark-store): fundo
+   #171412, cartões #221e1b, destaque vermelho mais claro #f87171.
+   O painel do dono e as demais telas continuam claras. */
 :root {
   --red: #dc2626;
   --red-dark: #b91c1c;
@@ -110,6 +112,7 @@ small, .muted { color: var(--muted); }
 .menu-item .info { flex: 1; min-width: 0; }
 .menu-item .price { font-weight: 800; color: var(--red); margin-top: 4px; }
 .menu-item.unavailable { opacity: .55; }
+.menu-item[data-add-card] { cursor: pointer; }
 .qty { display: inline-flex; align-items: center; gap: 8px; }
 .qty button { width: 30px; height: 30px; border-radius: 50%; border: 1.5px solid var(--red); background: #fff; color: var(--red); font-weight: 800; font-size: 16px; line-height: 1; }
 .cart-bar { position: sticky; bottom: 12px; background: var(--red); color: #fff; border-radius: 999px; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; font-weight: 800; box-shadow: 0 4px 16px rgba(0,0,0,.25); cursor: pointer; margin-top: 16px; }
@@ -175,6 +178,64 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
   #app, .topbar-inner { max-width: 1240px; }
   .orders-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* ---------- Vitrine do cliente: sempre escura ---------- */
+/* Só a vitrine (#pedir-<slug>) usa este tema: o app coloca a classe
+   dark-store no <body> ao abrir a loja e tira ao sair dela. A cor da
+   revenda altera SÓ o destaque (--red/--red-dark), nunca o fundo. */
+body.dark-store {
+  --bg: #171412;
+  --card: #221e1b;
+  --ink: #f5efe8;
+  --muted: #b3a89c;
+  --line: #3a332e;
+  --red: #f87171;
+  --red-dark: #dc2626;
+  --red-soft: #2e1f1c;
+  --green: #4ade80;
+  --amber: #fbbf24;
+  --shadow: 0 2px 12px rgba(0, 0, 0, .45);
+  color-scheme: dark;
+}
+body.dark-store #topbar { background: var(--card); }
+body.dark-store input, body.dark-store select, body.dark-store textarea { background: #2a2521; color: var(--ink); }
+body.dark-store label { color: #d8cfc4; }
+body.dark-store .btn { background: var(--red-dark); }
+body.dark-store .btn:hover { filter: brightness(.85); }
+body.dark-store .btn.ghost { background: transparent; color: var(--red); border-color: var(--red); }
+body.dark-store .btn.green { background: #15803d; }
+body.dark-store .tab { background: #2a2521; color: var(--ink); }
+body.dark-store .tab.active { background: var(--red-dark); color: #fff; }
+body.dark-store .chip { background: #2a2521; color: var(--ink); }
+body.dark-store .chip.active { background: var(--red-dark); color: #fff; }
+body.dark-store .qty button { background: #2a2521; }
+body.dark-store .cart-bar { background: var(--red-dark); }
+body.dark-store .track-dot { background: #2a2521; }
+body.dark-store .track-step.done .track-dot { background: var(--green); border-color: var(--green); }
+body.dark-store .track-step.current .track-dot { background: var(--red-dark); border-color: var(--red-dark); }
+body.dark-store .modal { background: var(--card); color: var(--ink); }
+body.dark-store .linkbox { background: #2a2521; }
+body.dark-store .low { color: #f87171; }
+body.dark-store .hero { background: linear-gradient(135deg, #450a0a 0%, var(--red-dark) 55%, #7f1d1d 100%); }
+body.dark-store .hero::after { background: linear-gradient(to top, rgba(0,0,0,.6), rgba(0,0,0,.1) 60%, rgba(0,0,0,0)); }
+
+/* ---------- Cartão de produto do painel do dono ---------- */
+/* Nome e descrição usam a largura toda em cima; os dois preços ficam
+   lado a lado embaixo; Editar/Excluir numa linha só. No celular um
+   cartão por linha; no computador, grade de 2 colunas. */
+.prod-grid { display: grid; gap: 12px; }
+.prod-card { border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: var(--card); }
+.prod-card .prod-img { width: 100%; max-width: 220px; height: 140px; object-fit: cover; border-radius: 10px; margin-bottom: 10px; background: var(--red-soft); display: block; }
+.prod-head { font-size: 16px; margin-bottom: 4px; }
+.prod-desc { margin: 4px 0 10px; }
+.prod-prices { display: flex; gap: 8px 24px; flex-wrap: wrap; margin: 8px 0; }
+.prod-price { display: flex; flex-direction: column; }
+.prod-price span { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+.prod-price strong { font-size: 16px; white-space: nowrap; }
+.prod-stock { margin: 4px 0 12px; }
+.prod-actions { display: flex; gap: 8px; }
+.prod-actions .btn { flex: 0 0 auto; }
+@media (min-width: 900px) { .prod-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* ---------- Impressão (QR do link do cliente) ---------- */
 /* #print-area fica escondido na tela: só aparece no papel. A folha do

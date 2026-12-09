@@ -130,11 +130,26 @@ function darkenHex(hex, factor) {
   const b = Math.max(0, Math.min(255, Math.round((n & 255) * factor)));
   return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
 }
+function mixWhite(hex, amount) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.round(((n >> 16) & 255) + (255 - ((n >> 16) & 255)) * amount);
+  const g = Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * amount);
+  const b = Math.round((n & 255) + (255 - (n & 255)) * amount);
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
 function applyBrand(color) {
   const c = /^#[0-9a-fA-F]{6}$/.test(String(color || '')) ? color : '#dc2626';
   const root = document.documentElement;
-  root.style.setProperty('--red', c);
-  root.style.setProperty('--red-dark', darkenHex(c, 0.75));
+  if (document.body.classList.contains('dark-store')) {
+    // Na vitrine escura o destaque precisa ser claro para contrastar:
+    // o vermelho padrão vira #f87171; outra cor da revenda é clareada
+    // misturando com branco. --red-dark guarda a cor original (botões).
+    root.style.setProperty('--red', c.toLowerCase() === '#dc2626' ? '#f87171' : mixWhite(c, 0.35));
+    root.style.setProperty('--red-dark', c);
+  } else {
+    root.style.setProperty('--red', c);
+    root.style.setProperty('--red-dark', darkenHex(c, 0.75));
+  }
 }
 function resetBrand() { applyBrand('#dc2626'); }
 
@@ -142,6 +157,7 @@ function resetBrand() { applyBrand('#dc2626'); }
 let currentSlug = null;
 let storefront = null; // {business, products, suspended, pending}
 let cart = {}; // productId -> {qty, mode: 'troca'|'completo'}
+let pendingMode = {}; // productId -> 'troca'|'completo' escolhido nos chips antes de entrar no carrinho
 let cartType = 'delivery';
 let reorderNotice = '';
 let myOrdersPhone = localStorage.getItem('gas_phone') || '';
@@ -184,6 +200,8 @@ function route() {
   const hash = location.hash || '';
   clearInterval(ownerOrdersTimer); ownerOrdersTimer = null;
   clearInterval(myOrdersTimer); myOrdersTimer = null;
+  pendingMode = {}; // troca de tela limpa o modo escolhido nos chips
+  document.body.classList.remove('dark-store');
   resetBrand();
   if (hash.startsWith('#pedir-')) {
     renderStorefront(hash.slice('#pedir-'.length));
@@ -310,6 +328,7 @@ async function doOwnerLogin(slug) {
 async function renderStorefront(slug) {
   currentSlug = slug;
   loadCart(slug);
+  document.body.classList.add('dark-store'); // vitrine do cliente é sempre escura
   topnav.innerHTML = '';
   app.innerHTML = `<div class="card"><p class="muted">Carregando…</p></div>`;
   let data;
@@ -382,10 +401,10 @@ async function renderStorefront(slug) {
 }
 function productCard(p) {
   const inCart = cart[p.id];
-  const mode = (inCart && inCart.mode) || 'troca';
+  const mode = (inCart && inCart.mode) || pendingMode[p.id] || 'troca';
   const out = Number(p.stock_full || 0) <= 0;
   const img = p.image_url ? `<img src="${esc(p.image_url)}" alt="">` : '';
-  return `<div class="menu-item ${out ? 'unavailable' : ''}">
+  return `<div class="menu-item ${out ? 'unavailable' : ''}" ${out ? '' : `data-add-card="${p.id}"`}>
     ${img}
     <div class="info">
       <strong>${esc(p.name)}</strong>
@@ -413,14 +432,18 @@ function renderCartBar() {
 document.addEventListener('click', (e) => {
   const modeBtn = e.target.closest('[data-mode]');
   if (modeBtn && storefront) {
-    const id = modeBtn.dataset.mode && modeBtn.dataset.id;
-    if (cart[id]) { cart[id].mode = modeBtn.dataset.mode; saveCart(currentSlug); renderStorefront(currentSlug); }
+    const id = modeBtn.dataset.id;
+    // O chip funciona mesmo antes de o produto entrar no carrinho:
+    // guarda o modo escolhido e atualiza o preço na hora.
+    pendingMode[id] = modeBtn.dataset.mode;
+    if (cart[id]) { cart[id].mode = modeBtn.dataset.mode; saveCart(currentSlug); }
+    renderStorefront(currentSlug);
     return;
   }
   const add = e.target.closest('[data-add]');
   if (add && storefront) {
     const id = add.dataset.add;
-    cart[id] = { qty: 1, mode: 'troca' };
+    cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' };
     saveCart(currentSlug); renderStorefront(currentSlug);
     return;
   }
@@ -438,6 +461,16 @@ document.addEventListener('click', (e) => {
       if (cart[id].qty <= 0) delete cart[id];
       saveCart(currentSlug); renderStorefront(currentSlug);
     }
+    return;
+  }
+  // Clicar no cartão do produto (nome, foto ou descrição) também adiciona:
+  // antes, só o botãozinho "+" funcionava e o toque no produto não fazia nada.
+  const card = e.target.closest('[data-add-card]');
+  if (card && storefront) {
+    const id = card.dataset.addCard;
+    if (cart[id]) { cart[id].qty = Math.min(20, cart[id].qty + 1); }
+    else { cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' }; }
+    saveCart(currentSlug); renderStorefront(currentSlug);
   }
 });
 
@@ -953,21 +986,23 @@ async function renderOwnerProducts(body, biz) {
     <div class="card">
       <div class="row" style="justify-content:space-between"><h3>Produtos</h3><button class="btn" id="btn-new-product">＋ Novo produto</button></div>
       <p class="muted">Preço da troca (cliente devolve o vazio) e preço completo (vasilhame novo). Ajuste as quantidades na aba Estoque.</p>
+      <div class="prod-grid">
       ${products.map((p) => `
-        <div class="menu-item">
-          ${p.image_url ? `<img src="${esc(p.image_url)}" alt="">` : ''}
-          <div class="info">
-            <strong>${esc(p.name)}</strong> <span class="muted">(${esc(KIND_LABEL[p.kind] || p.kind)})</span>
-            ${p.description ? `<p class="muted">${esc(p.description)}</p>` : ''}
-            <p>Troca: <strong>${fmt(p.price_exchange_cents)}</strong> · Completo: <strong>${fmt(p.price_full_cents)}</strong></p>
-            <p class="muted">Cheios: <strong>${Number(p.stock_full || 0)}</strong> · Vazios: <strong>${Number(p.stock_empty || 0)}</strong> ${Number(p.stock_full || 0) <= Number(p.min_stock || 0) && Number(p.min_stock || 0) > 0 ? '<span class="low">— estoque baixo!</span>' : ''}</p>
-            <p>${p.available === false ? '<span class="low">Indisponível</span>' : 'Disponível'}</p>
+        <div class="prod-card">
+          ${p.image_url ? `<img class="prod-img" src="${esc(p.image_url)}" alt="">` : ''}
+          <div class="prod-head"><strong>${esc(p.name)}</strong> <span class="muted">(${esc(KIND_LABEL[p.kind] || p.kind)})</span> ${p.available === false ? '<span class="low">Indisponível</span>' : ''}</div>
+          ${p.description ? `<p class="muted prod-desc">${esc(p.description)}</p>` : ''}
+          <div class="prod-prices">
+            <div class="prod-price"><span>Troca</span><strong>${fmt(p.price_exchange_cents)}</strong></div>
+            <div class="prod-price"><span>Completo</span><strong>${fmt(p.price_full_cents)}</strong></div>
           </div>
-          <div class="row" style="flex:0 0 auto">
+          <p class="muted prod-stock">Cheios: <strong>${Number(p.stock_full || 0)}</strong> · Vazios: <strong>${Number(p.stock_empty || 0)}</strong> ${Number(p.stock_full || 0) <= Number(p.min_stock || 0) && Number(p.min_stock || 0) > 0 ? '<span class="low">— estoque baixo!</span>' : ''}</p>
+          <div class="prod-actions">
             <button class="btn ghost small" data-edit-product="${p.id}">Editar</button>
             <button class="btn danger small" data-del-product="${p.id}">Excluir</button>
           </div>
         </div>`).join('') || '<p class="muted">Nenhum produto cadastrado.</p>'}
+      </div>
     </div>`;
   $('#btn-new-product').addEventListener('click', () => openProductForm(null, () => renderOwnerProducts(body, biz)));
   body.addEventListener('click', async (e) => {

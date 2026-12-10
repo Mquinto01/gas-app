@@ -13,6 +13,7 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
@@ -655,6 +656,20 @@ async function recordOrderRevenue(order) {
   });
 }
 
+// Efeitos da conclusão do pedido (primeira vez): baixa do estoque,
+// 1 selo de fidelidade e receita — só se o pagamento já estiver
+// confirmado (paid). Mesma regra no endpoint do dono e no link do
+// entregador; a receita é lançada uma única vez por pedido.
+async function applyDoneEffects(business, order) {
+  const items = (await store.listSafe('gas_order_items', business.id)).filter((i) => i.order_id === order.id);
+  await applyStockOnDelivery(order, items);
+  if (order.loyalty_stamp_counted !== true) {
+    await store.update('gas_orders', order.id, { loyalty_stamp_counted: true });
+    await awardLoyaltyStamp(business, order);
+  }
+  if (order.payment_status === 'paid') await recordOrderRevenue(order);
+}
+
 // Baixa do estoque na entrega (só na primeira conclusão do pedido):
 // cada botijão entregue sai dos cheios; na troca, o vazio do cliente
 // volta para os vazios. No completo (vasilhame novo), nenhum vazio volta.
@@ -817,7 +832,7 @@ app.post('/api/public/orders', async (req, res) => {
     coupon_code: coupon ? coupon.code : '', coupon_id: coupon ? coupon.id : '',
     total_cents: total, payment_method: payMethod, payment_status: 'pending',
     payment_note: '', receipt_url: '', receipt_mime: '',
-    wa_notified_json: [], status: 'received', driver_id: '',
+    wa_notified_json: [], status: 'received', driver_id: '', driver_token: '',
     scheduled_for: scheduledForIso,
     created_at: now, updated_at: now,
   };
@@ -860,8 +875,10 @@ app.post('/api/public/orders', async (req, res) => {
   }
   // Aviso automático de pedido recebido (uma única vez, se configurado).
   await maybeNotify(biz, order, 'received', orderNotifyText(biz, order, 'received'));
+  // O token do entregador nunca sai em resposta pública.
+  const { driver_token, ...publicOrder } = order;
   res.status(201).json({
-    order,
+    order: publicOrder,
     pix: payMethod === 'pix' ? { key: biz.pix_key, type: biz.pix_key_type, holder: biz.pix_holder_name, amount_cents: total } : null,
     gatewayPix,
     cardCheckout,
@@ -892,7 +909,7 @@ app.get('/api/public/my-orders', async (req, res) => {
     .filter((p) => p.customer_phone === String(phone).trim());
   const products = await store.listSafe('gas_products', biz.id);
   res.json({
-    orders: mine.map((o) => ({ ...o, items: byOrder[o.id] || [] })),
+    orders: mine.map((o) => { const { driver_token, ...rest } = o; return { ...rest, items: byOrder[o.id] || [] }; }),
     loyalty, plans,
     products: products.map((p) => ({ id: p.id, name: p.name, kind: p.kind })),
   });
@@ -913,7 +930,100 @@ app.post('/api/public/orders/:id/receipt', receiptUpload.single('comprovante'), 
     payment_note: '',
     updated_at: new Date().toISOString(),
   });
-  res.json({ order: updated, message: 'Comprovante enviado — aguardando a conferência da revenda.' });
+  const { driver_token, ...publicOrder } = updated;
+  res.json({ order: publicOrder, message: 'Comprovante enviado — aguardando a conferência da revenda.' });
+});
+
+// ---------- Link do entregador ----------
+// Página pública do entregador: sem login, só com o token do pedido.
+// O token é aleatório (24 bytes) e não adivinhável; sem ele, nada é
+// revelado — token errado, revenda bloqueada/pendente, pedido cancelado
+// ou concluído devolvem o mesmo erro genérico, sem dizer se o pedido
+// existe. A resposta traz só os dados que a página precisa (nunca o
+// token nem pedidos de outros clientes).
+const DRIVER_PAYABLE = ['dinheiro', 'cartao', 'na_entrega'];
+function driverOrderPublic(order, items, business, driver) {
+  return {
+    number: order.number,
+    business_name: business ? business.name : '',
+    customer_name: order.customer_name,
+    customer_phone: order.customer_phone,
+    type: order.type,
+    address: order.address_json || null,
+    notes: order.notes || '',
+    items: (items || []).map((i) => ({
+      name: i.name, mode: i.mode, quantity: i.quantity,
+      unit_price_cents: i.unit_price_cents, line_total_cents: i.line_total_cents,
+    })),
+    subtotal_cents: order.subtotal_cents, delivery_fee_cents: order.delivery_fee_cents,
+    discount_cents: order.discount_cents, total_cents: order.total_cents,
+    payment_method: order.payment_method, payment_status: order.payment_status,
+    status: order.status, driver_name: driver ? driver.name : '',
+    scheduled_for: order.scheduled_for || '',
+  };
+}
+async function driverOrderRefresh(order) {
+  const business = await store.getBusinessById(order.business_id);
+  const items = (await store.listSafe('gas_order_items', order.business_id)).filter((i) => i.order_id === order.id);
+  const driver = order.driver_id ? await store.get('gas_drivers', order.driver_id) : null;
+  return driverOrderPublic(order, items, business, driver);
+}
+async function findDriverOrder(token) {
+  if (!token || !/^[0-9a-f]{32,64}$/.test(token)) return null;
+  return store.findOrderByDriverToken(token);
+}
+app.get('/api/public/driver-order', async (req, res) => {
+  const order = await findDriverOrder(String(req.query.token || '').trim());
+  if (!order) return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  if (order.status === 'cancelled' || order.status === 'done') return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  const business = await store.getBusinessById(order.business_id);
+  if (!business || business.status === 'blocked' || business.approved === false) return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  res.json({ order: await driverOrderRefresh(order) });
+});
+app.post('/api/public/driver-order/:token/confirm', async (req, res) => {
+  const order = await findDriverOrder(String(req.params.token || '').trim());
+  if (!order) return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  if (order.status === 'cancelled') return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  const business = await store.getBusinessById(order.business_id);
+  if (!business || business.status === 'blocked' || business.approved === false) return res.status(404).json({ error: 'Link inválido ou expirado.' });
+  const action = String(req.body.action || '');
+  const now = new Date().toISOString();
+  if (action === 'out') {
+    // Saiu para entrega: só pedido de entrega, em preparo (ou pronto).
+    if (order.status === 'done') return res.status(409).json({ error: 'Pedido já concluído.' });
+    if (order.type !== 'delivery' || !['preparing', 'ready'].includes(order.status)) {
+      return res.status(409).json({ error: 'Este pedido não pode sair para entrega agora.' });
+    }
+    const updated = await store.update('gas_orders', order.id, { status: 'out', updated_at: now });
+    await maybeNotify(business, updated, 'out', orderNotifyText(business, updated, 'out'));
+    return res.json({ order: await driverOrderRefresh(updated) });
+  }
+  if (action === 'done') {
+    // Entrega concluída: só de "saiu para entrega"; mesmos efeitos da
+    // conclusão pelo dono (estoque, selo, receita se já estiver pago).
+    if (order.status === 'done') return res.status(409).json({ error: 'Pedido já concluído.' });
+    if (order.status !== 'out') return res.status(409).json({ error: 'Este pedido ainda não saiu para entrega.' });
+    const updated = await store.update('gas_orders', order.id, { status: 'done', updated_at: now });
+    await applyDoneEffects(business, updated);
+    await maybeNotify(business, updated, 'done', orderNotifyText(business, updated, 'done'));
+    return res.json({ order: await driverOrderRefresh(updated) });
+  }
+  if (action === 'paid') {
+    // Pagamento recebido: só dinheiro, maquininha ou pagar na entrega,
+    // com pagamento ainda pendente. Pix NUNCA passa por aqui — Pix
+    // manual é conferido pelo dono e Pix por gateway é automático.
+    // Vale também depois da entrega concluída (o entregador recebe o
+    // dinheiro na porta); se o pedido já estiver concluído, a receita
+    // entra no Financeiro na hora, igual ao "Confirmar pagamento" do dono.
+    if (!DRIVER_PAYABLE.includes(order.payment_method)) {
+      return res.status(409).json({ error: 'Este pagamento não é confirmado pelo entregador (Pix é conferido pelo dono).' });
+    }
+    if (order.payment_status !== 'pending') return res.status(409).json({ error: 'Este pagamento já foi confirmado.' });
+    const updated = await store.update('gas_orders', order.id, { payment_status: 'paid', payment_note: '', updated_at: now });
+    if (updated.status === 'done') await recordOrderRevenue(updated);
+    return res.json({ order: await driverOrderRefresh(updated) });
+  }
+  return res.status(400).json({ error: 'Ação inválida.' });
 });
 
 // ---------- Entrega programada (cliente) ----------
@@ -1219,15 +1329,7 @@ app.post('/api/owner/orders/:id/status', authOwner, async (req, res) => {
   const updated = await store.update('gas_orders', cur.id, { status, updated_at: new Date().toISOString() });
   // Na conclusão (primeira vez): baixa do estoque, 1 selo de fidelidade
   // e receita — só se o pagamento já estiver confirmado (paid).
-  if (status === 'done' && !wasDone) {
-    const items = (await store.listSafe('gas_order_items', req.business.id)).filter((i) => i.order_id === cur.id);
-    await applyStockOnDelivery(updated, items);
-    if (cur.loyalty_stamp_counted !== true) {
-      await store.update('gas_orders', cur.id, { loyalty_stamp_counted: true });
-      await awardLoyaltyStamp(req.business, updated);
-    }
-    if (updated.payment_status === 'paid') await recordOrderRevenue(updated);
-  }
+  if (status === 'done' && !wasDone) await applyDoneEffects(req.business, updated);
   // Aviso automático de mudança de status (uma única vez, se configurado).
   const notifyEvent = { preparing: 'preparing', ready: 'ready', out: 'out', done: 'done' }[status];
   if (notifyEvent) {
@@ -1246,6 +1348,20 @@ app.post('/api/owner/orders/:id/driver', authOwner, async (req, res) => {
   }
   const updated = await store.update('gas_orders', cur.id, { driver_id: driverId, updated_at: new Date().toISOString() });
   res.json({ order: updated });
+});
+
+// Link do entregador: gera um token aleatório e não adivinhável para o
+// pedido. Gerar de novo invalida o link anterior (só há um token por
+// pedido). O link em si é montado no navegador (#entregador-<token>).
+app.post('/api/owner/orders/:id/driver-link', authOwner, async (req, res) => {
+  const cur = await store.get('gas_orders', req.params.id);
+  if (!cur || cur.business_id !== req.business.id) return res.status(404).json({ error: 'Pedido não encontrado.' });
+  if (cur.status === 'cancelled') return res.status(409).json({ error: 'Pedido cancelado não precisa de link do entregador.' });
+  if (cur.status === 'done') return res.status(409).json({ error: 'Pedido já concluído — não precisa de link do entregador.' });
+  const token = crypto.randomBytes(24).toString('hex');
+  const updated = await store.update('gas_orders', cur.id, { driver_token: token, updated_at: new Date().toISOString() });
+  const driver = cur.driver_id ? await store.get('gas_drivers', cur.driver_id) : null;
+  res.json({ order: updated, token, driver_phone: driver ? (driver.phone || '') : '' });
 });
 
 // Conferência do comprovante Pix: aprovar → pago + receita no Financeiro

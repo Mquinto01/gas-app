@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS gas_orders (
   wa_notified_json TEXT DEFAULT '[]',
   coupon_code TEXT DEFAULT '', coupon_id TEXT DEFAULT '',
   status TEXT DEFAULT 'received', driver_id TEXT DEFAULT '',
+  driver_token TEXT DEFAULT '',
   scheduled_for TEXT DEFAULT '',
   loyalty_stamp_counted BOOLEAN DEFAULT FALSE,
   created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
@@ -216,6 +217,7 @@ async function initPg() {
     ['gas_orders', `coupon_id TEXT DEFAULT ''`],
     ['gas_orders', `loyalty_discount_applied BOOLEAN DEFAULT FALSE`],
     ['gas_orders', `driver_id TEXT DEFAULT ''`],
+    ['gas_orders', `driver_token TEXT DEFAULT ''`],
     ['gas_orders', `wa_notified_json TEXT DEFAULT '[]'`],
     ['gas_orders', `scheduled_for TEXT DEFAULT ''`],
     ['gas_orders', `receipt_mime TEXT DEFAULT ''`],
@@ -388,6 +390,14 @@ const store = {
   async financeForOrder(orderId) {
     if (usePg) { const { rows } = await pool.query('SELECT * FROM gas_finance_entries WHERE order_id=$1 LIMIT 1', [orderId]); return fromPgRow('gas_finance_entries', rows[0]); }
     return loadFile().gas_finance_entries.find((f) => f.order_id === orderId) || null;
+  },
+  // Busca um pedido pelo token do link do entregador (sem saber a
+  // revenda antes). O token é aleatório e não adivinhável; a busca é
+  // por igualdade exata.
+  async findOrderByDriverToken(token) {
+    if (!token) return null;
+    if (usePg) { const { rows } = await pool.query('SELECT * FROM gas_orders WHERE driver_token=$1 LIMIT 1', [token]); return fromPgRow('gas_orders', rows[0]); }
+    return loadFile().gas_orders.find((o) => o.driver_token === token) || null;
   },
   async gatewayChargesForRef(businessId, refKind, refId) {
     if (usePg) { const { rows } = await pool.query('SELECT * FROM gas_gateway_charges WHERE business_id=$1 AND ref_kind=$2 AND ref_id=$3 ORDER BY created_at DESC', [businessId, refKind, refId]); return rows; }

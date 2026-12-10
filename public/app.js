@@ -1,6 +1,7 @@
 // app.js — SPA do app de revendas de gás.
 // Rotas por hash: (vazio) página neutra · #pedir-<slug> vitrine do cliente
-// · #cadastrar cadastro · #gestao[-<slug>] painel do dono · #master Master.
+// · #cadastrar cadastro · #gestao[-<slug>] painel do dono · #master Master
+// · #entregador-<token> página pública do entregador (só com o link).
 // A página do cliente mostra APENAS a loja e o que comprar: nenhum
 // banner, seção ou botão de cadastro de revenda — o cadastro fica só na
 // página inicial neutra (e no acesso do dono), igual ao app de lanchonete.
@@ -36,6 +37,7 @@ const waShareLink = (msg) => `https://wa.me/?text=${encodeURIComponent(msg || ''
 const baseUrl = () => location.href.split('#')[0];
 const clientLink = (slug) => `${baseUrl()}#pedir-${slug}`;
 const ownerLink = (slug) => `${baseUrl()}#gestao-${slug}`;
+const driverLink = (token) => `${baseUrl()}#entregador-${token}`;
 
 let toastTimer = null;
 function toast(msg) {
@@ -236,6 +238,8 @@ function route() {
   resetBrand();
   if (hash.startsWith('#pedir-')) {
     renderStorefront(hash.slice('#pedir-'.length));
+  } else if (hash.startsWith('#entregador-')) {
+    renderDriverPage(hash.slice('#entregador-'.length));
   } else if (hash === '#cadastrar') {
     renderRegister();
   } else if (hash.startsWith('#gestao')) {
@@ -247,6 +251,71 @@ function route() {
   }
 }
 window.addEventListener('hashchange', route);
+
+// ---------- Página do entregador (link por pedido, sem login) ----------
+// Só quem tem o link (#entregador-<token>) vê o pedido — e só este
+// pedido. O entregador confirma a saída, a entrega e o pagamento
+// (dinheiro/maquininha/pagar na entrega) pelo celular dele. Pix nunca
+// passa por aqui: Pix manual é conferido pelo dono e Pix por gateway
+// é automático. Depois de cada ação, a tela é redesenhada com a
+// resposta do servidor (sem buscar de novo: após a entrega concluída
+// o link expira e o GET voltaria 404 — a confirmação fica na tela).
+async function renderDriverPage(token) {
+  document.body.classList.add('dark-store');
+  topnav.innerHTML = '<span class="muted">🛵 Entrega</span>';
+  app.innerHTML = '<p class="muted">Carregando pedido…</p>';
+  const render = (o, notice) => {
+    const addr = o.address ? [o.address.street, o.address.number, o.address.complement, o.address.neighborhood].filter(Boolean).join(', ') : '';
+    const mapsUrl = addr ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}` : '';
+    const canOut = o.type === 'delivery' && (o.status === 'preparing' || o.status === 'ready');
+    const canDone = o.status === 'out';
+    const canPaid = o.payment_status === 'pending' && ['dinheiro', 'cartao', 'na_entrega'].includes(o.payment_method);
+    app.innerHTML = `
+      <div class="card">
+        <h2>🛵 Entrega — Pedido #${o.number}</h2>
+        <p class="muted">${esc(o.business_name)}</p>
+        ${notice ? `<div class="alert ok">${esc(notice)}</div>` : ''}
+        <p><strong>${esc(o.customer_name)}</strong>${o.customer_phone ? ` · ${esc(o.customer_phone)} <a class="btn ghost small" href="tel:${esc(String(o.customer_phone).replace(/\D/g, ''))}">📞 Ligar</a>` : ''}</p>
+        ${o.type === 'delivery' && addr ? `<p>📍 ${esc(addr)}${o.address.reference ? ` (${esc(o.address.reference)})` : ''}<br><a class="btn ghost small" href="${mapsUrl}" target="_blank" rel="noopener">Abrir no mapa</a></p>` : '<p>🏪 Retirada no balcão</p>'}
+        ${o.notes ? `<p>Obs.: ${esc(o.notes)}</p>` : ''}
+        <p>${(o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>')}</p>
+        ${o.delivery_fee_cents ? `<p>Taxa de entrega: ${fmt(o.delivery_fee_cents)}</p>` : ''}
+        <p><strong>Total: ${fmt(o.total_cents)}</strong></p>
+        <p>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b> — <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
+        <p>Status: <span class="status ${o.status}">${esc(STATUS_LABEL[o.status] || o.status)}</span></p>
+        <div class="kbd-row" style="margin-top:12px">
+          ${canOut ? '<button class="btn" id="btn-driver-out">Saiu para entrega</button>' : ''}
+          ${canDone ? '<button class="btn" id="btn-driver-done">Entrega concluída</button>' : ''}
+          ${canPaid ? '<button class="btn green" id="btn-driver-paid">Pagamento recebido</button>' : ''}
+        </div>
+        <div id="driver-msg"></div>
+        ${o.status === 'done' ? '<p class="muted">Entrega registrada. Obrigado!</p>' : ''}
+      </div>`;
+    const act = async (action, okMsg) => {
+      const msg = $('#driver-msg');
+      if (msg) msg.innerHTML = '<p class="muted">Confirmando…</p>';
+      try {
+        const r = await api(`/api/public/driver-order/${encodeURIComponent(token)}/confirm`, { method: 'POST', body: JSON.stringify({ action }) });
+        toast(okMsg);
+        render(r.order, okMsg);
+      } catch (err) {
+        if (msg) msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+      }
+    };
+    const bOut = $('#btn-driver-out');
+    if (bOut) bOut.addEventListener('click', () => act('out', 'Saída para entrega confirmada!'));
+    const bDone = $('#btn-driver-done');
+    if (bDone) bDone.addEventListener('click', () => act('done', 'Entrega concluída!'));
+    const bPaid = $('#btn-driver-paid');
+    if (bPaid) bPaid.addEventListener('click', () => act('paid', 'Pagamento recebido confirmado!'));
+  };
+  try {
+    const data = await api(`/api/public/driver-order?token=${encodeURIComponent(token)}`);
+    render(data.order, '');
+  } catch (e) {
+    app.innerHTML = `<div class="card"><h2>🛵 Entrega</h2><div class="alert err">${esc(e.message || 'Link inválido ou expirado.')}</div><p class="muted">Peça um novo link ao dono da revenda.</p></div>`;
+  }
+}
 
 // ---------- Instalar o app (PWA) ----------
 // O app é instalável pelo navegador (não é APK de verdade): instalar
@@ -1357,6 +1426,16 @@ async function renderOwnerOrders(body, biz) {
               ${drivers.filter((d) => d.active !== false).map((d) => `<option value="${d.id}" ${o.driver_id === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}
             </select>
           </div>
+          ${o.type === 'delivery' && o.status !== 'done' && o.status !== 'cancelled' ? `
+          <div style="margin-top:8px">
+            <label>🛵 Link do entregador</label>
+            ${o.driver_token ? `<div class="linkbox">${esc(driverLink(o.driver_token))}</div>
+            <div class="kbd-row">
+              <button class="btn ghost small" data-copy-driver-link="${o.driver_token}">Copiar link</button>
+              <button class="btn ghost small" data-driver-link="${o.id}">Gerar novo link</button>
+            </div>` : `<p class="muted">Gere o link e envie ao entregador — ele confirma a saída, a entrega e o pagamento pelo celular dele, sem precisar avisar você.</p>
+            <button class="btn ghost small" data-driver-link="${o.id}">Enviar link ao entregador</button>`}
+          </div>` : ''}
         </div>`;
       };
       body.innerHTML = `
@@ -1382,6 +1461,28 @@ async function renderOwnerOrders(body, biz) {
     if (mp) {
       try { await apiAuth(`/api/owner/orders/${mp.dataset.markPaid}/mark-paid`, { method: 'POST', body: JSON.stringify({}) }); toast('Pagamento confirmado!'); await load({ silent: true }); }
       catch (err) { toast(err.message); }
+      return;
+    }
+    const dl = e.target.closest('[data-driver-link]');
+    if (dl) {
+      const orderId = dl.dataset.driverLink;
+      try {
+        const data = await apiAuth(`/api/owner/orders/${orderId}/driver-link`, { method: 'POST', body: JSON.stringify({}) });
+        const link = driverLink(data.token);
+        const msg = `Olá! Aqui é da ${biz.name} — entrega do pedido #${data.order.number}. Confirme a saída, a entrega e o pagamento neste link: ${link}`;
+        if (data.driver_phone) {
+          window.open(waLink(data.driver_phone, msg), '_blank');
+          toast('Abrindo o WhatsApp do entregador…');
+        } else {
+          copyText(link, 'Link do entregador copiado — envie a ele!');
+        }
+        await load({ silent: true });
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const cdl = e.target.closest('[data-copy-driver-link]');
+    if (cdl) {
+      copyText(driverLink(cdl.dataset.copyDriverLink), 'Link do entregador copiado!');
       return;
     }
     const ok = e.target.closest('[data-receipt-ok]');

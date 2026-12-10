@@ -530,7 +530,7 @@ function hideInstallBanner() {
 function installStepsText() {
   if (isInAppBrowser()) return 'Você está no navegador do WhatsApp — toque nos três pontinhos e escolha "Abrir no Chrome" (ou "Abrir no navegador"). Depois volte aqui e toque em Instalar.';
   if (isIOS()) return 'No Safari: toque em Compartilhar (o quadrado com a seta para cima) e depois em "Adicionar à Tela de Início".';
-  return 'No Chrome: toque no menu ⋮ e depois em "Adicionar à tela inicial".';
+  return 'A janela de instalar não apareceu aqui. Abra este link direto no Chrome ou no Edge (cole o endereço na barra do navegador) e toque em Instalar — ou no menu ⋮, em "Adicionar à tela inicial".';
 }
 const INSTALL_BANNER_TEXT = {
   cliente: { icon: '/icons/icon.svg', title: '📲 Instalar o app na tela inicial', text: 'Peça o gás mais rápido, sem abrir o navegador — o atalho fica com a logo na sua tela.' },
@@ -691,6 +691,7 @@ function renderRegister() {
 // ---------- Login do dono ----------
 function ownerLoginForm(slug, msg) {
   return `
+    ${shouldShowInstallBanner() ? installBannerHtml('dono') : ''}
     <div class="card">
       <h2>Entrar como dono</h2>
       ${msg ? `<div class="alert warn">${esc(msg)}</div>` : ''}
@@ -706,6 +707,7 @@ function ownerLoginForm(slug, msg) {
     </div>`;
 }
 async function doOwnerLogin(slug) {
+  wireInstallBanner();
   const form = $('#owner-login-form');
   form.addEventListener('submit', async (e) => {
     e.preventDefault();

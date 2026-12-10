@@ -22,6 +22,12 @@ const getMasterToken = () => localStorage.getItem(MASTER_KEY) || '';
 const setToken = (t) => t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY);
 const setMasterToken = (t) => t ? localStorage.setItem(MASTER_KEY, t) : localStorage.removeItem(MASTER_KEY);
 
+// Versão do app, exibida no rodapé da página inicial e do painel do
+// dono. Para subir a versão, basta trocar estas duas constantes.
+const APP_VERSION = '1.0';
+const APP_VERSION_DATE = '10/12/2026';
+const appVersionText = () => `v${APP_VERSION} · ${APP_VERSION_DATE}`;
+
 const fmt = (cents) => `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const waDigits = (raw) => String(raw || '').replace(/\D/g, '');
@@ -619,7 +625,7 @@ function renderNeutral() {
       <a class="btn block" href="#cadastrar">Cadastrar minha revenda</a>
       <p class="muted" style="text-align:center"><small>Depois do cadastro, sua revenda aguarda aprovação para começar a vender.</small></p>
     </div>
-    <p class="footer-note">Gás — app de pedidos para revendas de gás de cozinha</p>`;
+    <p class="footer-note">Gás — app de pedidos para revendas de gás de cozinha · ${appVersionText()}</p>`;
   tapCounter($('#neutral-hero'), 8, () => { forceMasterLogin = true; location.hash = '#master'; });
 }
 
@@ -1484,7 +1490,8 @@ async function renderOwner(slug) {
       </div>
     </div>
     <div class="tabs">${tabs.map(([k, label]) => `<button class="tab ${ownerTab === k ? 'active' : ''}" data-tab="${k}">${label}</button>`).join('')}</div>
-    <div id="owner-body"></div>`;
+    <div id="owner-body"></div>
+    <p class="footer-note">${appVersionText()}</p>`;
   wireInstallBanner();
   $$('.tab').forEach((t) => t.addEventListener('click', () => { ownerTab = t.dataset.tab; renderOwner(biz.slug); }));
   const body = $('#owner-body');

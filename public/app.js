@@ -196,8 +196,14 @@ let ownerOrdersTimer = null;
 let ownerOrdersSig = ''; // assinatura dos pedidos p/ detectar mudança e bipar
 let myOrdersTimer = null;
 let myOrdersSig = ''; // assinatura dos pedidos do cliente p/ detectar mudança e bipar
+let driverPhone = localStorage.getItem('gas_driver_phone') || '';
+let driverSlug = localStorage.getItem('gas_driver_slug') || '';
+let driverListSlug = ''; // revenda da tela de entregas aberta no momento
+let driverDeliveriesTimer = null;
+let driverDeliveriesSig = ''; // assinatura das entregas p/ detectar chegada e bipar
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentSlug && myOrdersPhone && $('#my-orders-list')) loadMyOrders();
+  if (document.visibilityState === 'visible' && $('#driver-deliveries-list')) loadDriverDeliveries();
 });
 let forceOwnerLogin = false;
 let forceMasterLogin = false;
@@ -233,19 +239,28 @@ function route() {
   const hash = location.hash || '';
   clearInterval(ownerOrdersTimer); ownerOrdersTimer = null;
   clearInterval(myOrdersTimer); myOrdersTimer = null;
+  clearInterval(driverDeliveriesTimer); driverDeliveriesTimer = null;
   pendingMode = {}; // troca de tela limpa o modo escolhido nos chips
   document.body.classList.remove('dark-store');
   resetBrand();
   // Manifesto por papel: instalar a partir de cada tela instala a
   // variante certa (ícone e cor próprios). Master e neutra usam o do cliente.
   setInstallManifest(
-    hash.startsWith('#entregador-') ? 'entregador'
+    (hash.startsWith('#entregador-') || hash.startsWith('#entregas')) ? 'entregador'
     : hash.startsWith('#gestao') ? 'dono' : 'cliente'
   );
   if (hash.startsWith('#pedir-')) {
     renderStorefront(hash.slice('#pedir-'.length));
   } else if (hash.startsWith('#entregador-')) {
     renderDriverPage(hash.slice('#entregador-'.length));
+  } else if (hash.startsWith('#entregas-')) {
+    renderDriverDeliveries(hash.slice('#entregas-'.length));
+  } else if (hash === '#entregas') {
+    // Atalho instalado do entregador: abre a tela de entregas da
+    // revenda lembrada no aparelho; sem nada lembrado, orienta a
+    // abrir um link de entrega primeiro.
+    if (driverSlug) { location.hash = `#entregas-${driverSlug}`; return; }
+    renderDriverHome();
   } else if (hash === '#cadastrar') {
     renderRegister();
   } else if (hash.startsWith('#gestao')) {
@@ -271,6 +286,12 @@ async function renderDriverPage(token) {
   topnav.innerHTML = '<span class="muted">🛵 Entrega</span>';
   app.innerHTML = '<p class="muted">Carregando pedido…</p>';
   const render = (o, notice) => {
+    // Lembra a revenda no aparelho: o atalho instalado do entregador
+    // abre direto a tela de entregas dessa revenda (#entregas).
+    if (o.business_slug) {
+      driverSlug = o.business_slug;
+      try { localStorage.setItem('gas_driver_slug', o.business_slug); } catch {}
+    }
     const addr = o.address ? [o.address.street, o.address.number, o.address.complement, o.address.neighborhood].filter(Boolean).join(', ') : '';
     const mapsUrl = addr ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}` : '';
     const canOut = o.type === 'delivery' && (o.status === 'preparing' || o.status === 'ready');
@@ -304,7 +325,9 @@ async function renderDriverPage(token) {
       try {
         const r = await api(`/api/public/driver-order/${encodeURIComponent(token)}/confirm`, { method: 'POST', body: JSON.stringify({ action }) });
         toast(okMsg);
-        render(r.order, okMsg);
+        // Se o entregador saiu desta página enquanto a confirmação
+        // estava no ar, não redesenha por cima da tela atual.
+        if (location.hash === `#entregador-${token}`) render(r.order, okMsg);
       } catch (err) {
         if (msg) msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
       }
@@ -319,10 +342,123 @@ async function renderDriverPage(token) {
   };
   try {
     const data = await api(`/api/public/driver-order?token=${encodeURIComponent(token)}`);
+    if (location.hash !== `#entregador-${token}`) return; // saiu da página enquanto carregava
     render(data.order, '');
   } catch (e) {
+    if (location.hash !== `#entregador-${token}`) return; // saiu da página enquanto carregava
     app.innerHTML = `<div class="card"><h2>🛵 Entrega</h2><div class="alert err">${esc(e.message || 'Link inválido ou expirado.')}</div><p class="muted">Peça um novo link ao dono da revenda.</p></div>`;
   }
+}
+
+// ---------- Minhas entregas (entregador, sem login) ----------
+// O entregador se identifica pelo WhatsApp (mesmo modelo do "Meus
+// pedidos" do cliente): digita uma vez e fica salvo no aparelho. A
+// lista mostra só as entregas em aberto atribuídas a ele naquela
+// revenda. Quando o dono atribui o entregador ao pedido, a entrega já
+// aparece aqui — sem precisar de WhatsApp. Tocar numa entrega abre a
+// página dela (#entregador-<token>), com os botões de ação. A lista
+// atualiza sozinha a cada 30 s e bipa quando chega entrega nova
+// (na primeira carga não toca, igual ao bip do painel do dono).
+function renderDriverHome() {
+  document.body.classList.add('dark-store');
+  topnav.innerHTML = '<span class="muted">🛵 Entregas</span>';
+  app.innerHTML = `
+    ${shouldShowInstallBanner() ? installBannerHtml('entregador') : ''}
+    <div class="card">
+      <h2>🛵 Minhas entregas</h2>
+      <p>Para ver suas entregas, abra um link de entrega que o dono da revenda enviou para você (pelo WhatsApp). Depois disso, este aplicativo vai lembrar da sua revenda e abrir suas entregas direto aqui.</p>
+      <p class="muted">Cada entrega aparece aqui assim que o dono da revenda escolhe você como entregador do pedido.</p>
+    </div>`;
+  wireInstallBanner();
+}
+async function renderDriverDeliveries(slug) {
+  if (!slug) { renderDriverHome(); return; }
+  document.body.classList.add('dark-store');
+  driverListSlug = slug;
+  driverSlug = slug;
+  try { localStorage.setItem('gas_driver_slug', slug); } catch {}
+  topnav.innerHTML = '<span class="muted">🛵 Minhas entregas</span>';
+  driverDeliveriesSig = '';
+  app.innerHTML = `
+    ${shouldShowInstallBanner() ? installBannerHtml('entregador') : ''}
+    <div class="card">
+      <div class="head">
+        <h2>🛵 Minhas entregas</h2>
+        <button class="btn ghost small" id="btnSomEntregador" type="button" title="Som ligado — tocar para silenciar os avisos">🔔</button>
+      </div>
+      <p class="muted">Entregas em aberto atribuídas a você.</p>
+      <form id="driver-phone-form">
+        <label>Seu WhatsApp</label>
+        <input name="phone" required minlength="8" maxlength="20" value="${esc(driverPhone)}" placeholder="(22) 99999-9999" inputmode="tel">
+        <button class="btn block" type="submit" style="margin-top:10px">Ver minhas entregas</button>
+      </form>
+      <div id="driver-deliveries-list"></div>
+      <div class="kbd-row" style="margin-top:12px">
+        <button class="btn ghost" id="btn-driver-refresh" type="button">↻ Atualizar</button>
+        ${driverPhone ? '<button class="btn ghost" id="btn-driver-change-phone" type="button">Trocar número</button>' : ''}
+      </div>
+    </div>`;
+  wireInstallBanner();
+  const updateBell = () => {
+    const b = $('#btnSomEntregador'); if (!b) return;
+    b.textContent = somLigado ? '🔔' : '🔇';
+    b.title = somLigado ? 'Som ligado — tocar para silenciar os avisos' : 'Som silenciado — tocar para ativar os avisos';
+  };
+  updateBell();
+  $('#btnSomEntregador').addEventListener('click', () => {
+    somLigado = !somLigado;
+    localStorage.setItem('gasSom', somLigado ? 'on' : 'off');
+    updateBell();
+    if (somLigado) beep(1);
+  });
+  $('#driver-phone-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    driverPhone = new FormData(e.target).get('phone').trim();
+    localStorage.setItem('gas_driver_phone', driverPhone);
+    renderDriverDeliveries(slug);
+  });
+  const changeBtn = $('#btn-driver-change-phone');
+  if (changeBtn) changeBtn.addEventListener('click', () => {
+    driverPhone = '';
+    localStorage.removeItem('gas_driver_phone');
+    renderDriverDeliveries(slug);
+  });
+  $('#btn-driver-refresh').addEventListener('click', () => loadDriverDeliveries());
+  if (driverPhone) loadDriverDeliveries();
+}
+async function loadDriverDeliveries() {
+  const list = $('#driver-deliveries-list');
+  if (!list || !driverListSlug || !driverPhone) return;
+  list.innerHTML = '<p class="muted">Carregando…</p>';
+  try {
+    const data = await api(`/api/public/driver-deliveries?slug=${encodeURIComponent(driverListSlug)}&phone=${encodeURIComponent(driverPhone)}`);
+    if (!document.contains(list)) return; // saiu da tela enquanto carregava
+    const deliveries = data.deliveries || [];
+    const sig = deliveries.map((o) => `${o.number}:${o.status}:${o.payment_status}`).join('|');
+    if (driverDeliveriesSig && sig !== driverDeliveriesSig) beep(5);
+    driverDeliveriesSig = sig;
+    const driverName = data.driver ? data.driver.name : '';
+    list.innerHTML = `
+      ${driverName ? `<p><strong>${esc(driverName)}</strong></p>` : '<p class="low">Esse WhatsApp não está cadastrado como entregador nesta revenda. Confira o número ou peça ao dono da revenda para cadastrar você.</p>'}
+      ${deliveries.length ? deliveries.map((o) => {
+        const addr = o.address ? [o.address.street, o.address.number, o.address.complement, o.address.neighborhood].filter(Boolean).join(', ') : '';
+        const items = (o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>');
+        return `<div class="card order-card">
+          <div class="head">
+            <strong>Pedido #${o.number}</strong>
+            <span class="status ${o.status}">${esc(STATUS_LABEL[o.status] || o.status)}</span>
+          </div>
+          <p><strong>${esc(o.customer_name)}</strong>${o.customer_phone ? ` · ${esc(o.customer_phone)}` : ''}</p>
+          ${addr ? `<p>📍 ${esc(addr)}</p>` : ''}
+          <p>${items}</p>
+          <p class="muted">${esc(PAY_LABEL[o.payment_method] || o.payment_method)} · <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
+          <p><strong>Total: ${fmt(o.total_cents)}</strong></p>
+          ${o.token ? `<a class="btn block" href="#entregador-${o.token}">Abrir entrega</a>` : '<p class="muted">Link ainda não gerado — peça ao dono da revenda para gerar o link desta entrega.</p>'}
+        </div>`;
+      }).join('') : (driverName ? '<p class="muted">Nenhuma entrega no momento.</p>' : '')}`;
+    clearInterval(driverDeliveriesTimer);
+    driverDeliveriesTimer = setInterval(() => { if ($('#driver-deliveries-list')) loadDriverDeliveries(); }, 30000);
+  } catch (e) { list.innerHTML = `<div class="alert err">${esc(e.message)}</div>`; }
 }
 
 // ---------- Manifesto por papel (ícone e cor próprios) ----------

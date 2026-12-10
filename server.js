@@ -935,6 +935,19 @@ app.post('/api/public/orders/:id/receipt', receiptUpload.single('comprovante'), 
 });
 
 // ---------- Link do entregador ----------
+// Telefone: compara só os dígitos, aceitando com ou sem o 55 do Brasil
+// (o entregador pode digitar 22999997777 ou 552299997777 e casa com o
+// cadastro, e vice-versa). DDD 55 não existe, então tirar o 55 inicial
+// de um número de 12 ou 13 dígitos é seguro.
+function phoneDigits(phone) { return String(phone || '').replace(/\D/g, ''); }
+function samePhone(a, b) {
+  const da = phoneDigits(a), db = phoneDigits(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  const strip55 = (d) => ((d.length === 12 || d.length === 13) && d.startsWith('55') ? d.slice(2) : d);
+  return strip55(da) === strip55(db);
+}
+
 // Página pública do entregador: sem login, só com o token do pedido.
 // O token é aleatório (24 bytes) e não adivinhável; sem ele, nada é
 // revelado — token errado, revenda bloqueada/pendente, pedido cancelado
@@ -946,6 +959,7 @@ function driverOrderPublic(order, items, business, driver) {
   return {
     number: order.number,
     business_name: business ? business.name : '',
+    business_slug: business ? business.slug : '',
     customer_name: order.customer_name,
     customer_phone: order.customer_phone,
     type: order.type,
@@ -1024,6 +1038,34 @@ app.post('/api/public/driver-order/:token/confirm', async (req, res) => {
     return res.json({ order: await driverOrderRefresh(updated) });
   }
   return res.status(400).json({ error: 'Ação inválida.' });
+});
+
+// ---------- Minhas entregas (entregador, sem login) ----------
+// O entregador se identifica pelo WhatsApp (mesmo modelo do "Meus
+// pedidos" do cliente): o telefone digitado casa com o cadastro de
+// entregadores da revenda (com ou sem o 55). A resposta traz só os
+// pedidos de entrega em aberto atribuídos a ele, cada um com o token
+// do próprio pedido — nunca tokens de pedidos de outros entregadores
+// nem dados de outros entregadores. Número não cadastrado vê lista
+// vazia (o front mostra "nenhuma entrega"), sem revelar cadastros.
+app.get('/api/public/driver-deliveries', async (req, res) => {
+  const { slug, phone } = req.query;
+  const biz = slug ? await store.getBusinessBySlug(String(slug)) : null;
+  if (!biz) return res.status(404).json({ error: 'Revenda não encontrada.' });
+  if (biz.status === 'blocked' || biz.approved === false) return res.status(404).json({ error: 'Revenda não encontrada.' });
+  if (!phone || phoneDigits(phone).length < 8) return res.status(400).json({ error: 'Informe o WhatsApp.' });
+  const drivers = await store.listSafe('gas_drivers', biz.id);
+  const me = drivers.find((d) => samePhone(d.phone, phone));
+  if (!me) return res.json({ driver: null, deliveries: [] });
+  const all = await store.listSafe('gas_orders', biz.id);
+  const mine = all.filter((o) => o.driver_id === me.id && o.type === 'delivery' && o.status !== 'cancelled' && o.status !== 'done');
+  const items = await store.listSafe('gas_order_items', biz.id);
+  const byOrder = {};
+  for (const it of items) (byOrder[it.order_id] = byOrder[it.order_id] || []).push(it);
+  res.json({
+    driver: { id: me.id, name: me.name },
+    deliveries: mine.map((o) => ({ ...driverOrderPublic(o, byOrder[o.id] || [], biz, me), token: o.driver_token || '' })),
+  });
 });
 
 // ---------- Entrega programada (cliente) ----------
@@ -1346,7 +1388,16 @@ app.post('/api/owner/orders/:id/driver', authOwner, async (req, res) => {
     const driver = await store.get('gas_drivers', driverId);
     if (!driver || driver.business_id !== req.business.id) return res.status(404).json({ error: 'Entregador não encontrado.' });
   }
-  const updated = await store.update('gas_orders', cur.id, { driver_id: driverId, updated_at: new Date().toISOString() });
+  // Ao atribuir um entregador a um pedido sem link, o token já nasce
+  // aqui — a entrega aparece no aplicativo do entregador ("Minhas
+  // entregas") sem o dono precisar gerar o link. O botão de WhatsApp
+  // continua existindo como alternativa. Remover o entregador não
+  // apaga o token que já existe.
+  const patch = { driver_id: driverId, updated_at: new Date().toISOString() };
+  if (driverId && !cur.driver_token && cur.status !== 'cancelled' && cur.status !== 'done') {
+    patch.driver_token = crypto.randomBytes(24).toString('hex');
+  }
+  const updated = await store.update('gas_orders', cur.id, patch);
   res.json({ order: updated });
 });
 

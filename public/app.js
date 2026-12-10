@@ -23,10 +23,9 @@ const setToken = (t) => t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.re
 const setMasterToken = (t) => t ? localStorage.setItem(MASTER_KEY, t) : localStorage.removeItem(MASTER_KEY);
 
 // Versão do app, exibida no rodapé da página inicial e do painel do
-// dono. Para subir a versão, basta trocar estas duas constantes.
+// dono. Para subir a versão, basta trocar esta constante.
 const APP_VERSION = '1.0';
-const APP_VERSION_DATE = '10/12/2026';
-const appVersionText = () => `v${APP_VERSION} · ${APP_VERSION_DATE}`;
+const appVersionText = () => `v${APP_VERSION}`;
 
 const fmt = (cents) => `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

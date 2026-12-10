@@ -236,6 +236,12 @@ function route() {
   pendingMode = {}; // troca de tela limpa o modo escolhido nos chips
   document.body.classList.remove('dark-store');
   resetBrand();
+  // Manifesto por papel: instalar a partir de cada tela instala a
+  // variante certa (ícone e cor próprios). Master e neutra usam o do cliente.
+  setInstallManifest(
+    hash.startsWith('#entregador-') ? 'entregador'
+    : hash.startsWith('#gestao') ? 'dono' : 'cliente'
+  );
   if (hash.startsWith('#pedir-')) {
     renderStorefront(hash.slice('#pedir-'.length));
   } else if (hash.startsWith('#entregador-')) {
@@ -271,6 +277,7 @@ async function renderDriverPage(token) {
     const canDone = o.status === 'out';
     const canPaid = o.payment_status === 'pending' && ['dinheiro', 'cartao', 'na_entrega'].includes(o.payment_method);
     app.innerHTML = `
+      ${shouldShowInstallBanner() ? installBannerHtml('entregador') : ''}
       <div class="card">
         <h2>🛵 Entrega — Pedido #${o.number}</h2>
         <p class="muted">${esc(o.business_name)}</p>
@@ -308,6 +315,7 @@ async function renderDriverPage(token) {
     if (bDone) bDone.addEventListener('click', () => act('done', 'Entrega concluída!'));
     const bPaid = $('#btn-driver-paid');
     if (bPaid) bPaid.addEventListener('click', () => act('paid', 'Pagamento recebido confirmado!'));
+    wireInstallBanner();
   };
   try {
     const data = await api(`/api/public/driver-order?token=${encodeURIComponent(token)}`);
@@ -315,6 +323,30 @@ async function renderDriverPage(token) {
   } catch (e) {
     app.innerHTML = `<div class="card"><h2>🛵 Entrega</h2><div class="alert err">${esc(e.message || 'Link inválido ou expirado.')}</div><p class="muted">Peça um novo link ao dono da revenda.</p></div>`;
   }
+}
+
+// ---------- Manifesto por papel (ícone e cor próprios) ----------
+// Cada tela instala uma variante do app: cliente (vermelho), dono
+// (vinho) e entregador (âmbar). O navegador identifica o app instalado
+// pelo `id` do manifesto, por isso cada variante tem id próprio mesmo
+// com o mesmo start_url "/". O Master não instala nada e usa o do
+// cliente. A troca acontece no route(), antes do beforeinstallprompt,
+// para o prompt nativo instalar a variante da tela atual. O iOS usa o
+// apple-touch-icon, por isso ele também é trocado por papel.
+const ROLE_MANIFESTS = {
+  cliente: { manifest: '/manifest.webmanifest', theme: '#dc2626', icon: '/icons/icon.svg', touch: '/icons/apple-touch-icon.png' },
+  dono: { manifest: '/manifest-dono.webmanifest', theme: '#7f1d1d', icon: '/icons/icon-dono.svg', touch: '/icons/apple-touch-icon-dono.png' },
+  entregador: { manifest: '/manifest-entregador.webmanifest', theme: '#b45309', icon: '/icons/icon-entregador.svg', touch: '/icons/apple-touch-icon-entregador.png' },
+};
+function setInstallManifest(role) {
+  const m = ROLE_MANIFESTS[role] || ROLE_MANIFESTS.cliente;
+  let link = document.querySelector('link[rel="manifest"]');
+  if (!link) { link = document.createElement('link'); link.rel = 'manifest'; document.head.appendChild(link); }
+  link.setAttribute('href', m.manifest);
+  const theme = document.querySelector('meta[name="theme-color"]');
+  if (theme) theme.setAttribute('content', m.theme);
+  const touch = document.querySelector('link[rel="apple-touch-icon"]');
+  if (touch) touch.setAttribute('href', m.touch);
 }
 
 // ---------- Instalar o app (PWA) ----------
@@ -364,12 +396,18 @@ function installStepsText() {
   if (isIOS()) return 'No Safari: toque em Compartilhar (o quadrado com a seta para cima) e depois em "Adicionar à Tela de Início".';
   return 'No Chrome: toque no menu ⋮ e depois em "Adicionar à tela inicial".';
 }
-function installBannerHtml() {
+const INSTALL_BANNER_TEXT = {
+  cliente: { icon: '/icons/icon.svg', title: '📲 Instalar o app na tela inicial', text: 'Peça o gás mais rápido, sem abrir o navegador — o atalho fica com a logo na sua tela.' },
+  dono: { icon: '/icons/icon-dono.svg', title: '📲 Instalar o painel na tela inicial', text: 'Gerencie sua revenda mais rápido — pedidos, estoque e financeiro num atalho só.' },
+  entregador: { icon: '/icons/icon-entregador.svg', title: '📲 Instalar o app de entregas na tela inicial', text: 'Suas entregas num atalho só — saída, conclusão e pagamento sem abrir o navegador.' },
+};
+function installBannerHtml(role = 'cliente') {
+  const t = INSTALL_BANNER_TEXT[role] || INSTALL_BANNER_TEXT.cliente;
   return `<div class="install-banner" id="install-banner">
-    <img src="/icons/icon.svg" alt="" width="44" height="44">
+    <img src="${t.icon}" alt="" width="44" height="44">
     <div class="ib-text">
-      <strong>📲 Instalar o app na tela inicial</strong>
-      <p>Peça o gás mais rápido, sem abrir o navegador — o atalho fica com a logo na sua tela.</p>
+      <strong>${t.title}</strong>
+      <p>${t.text}</p>
       <p class="ib-steps" id="install-steps" hidden></p>
     </div>
     <div class="ib-btns">
@@ -1300,6 +1338,7 @@ async function renderOwner(slug) {
     setToken(''); location.hash = '#cadastrar'; route();
   });
   app.innerHTML = `
+    ${shouldShowInstallBanner() ? installBannerHtml('dono') : ''}
     <div class="card">
       <div class="store-head">
         ${biz.logo_url ? `<img class="logo" src="${esc(biz.logo_url)}" alt="Logo">` : '<span style="font-size:44px;line-height:1">🔥</span>'}
@@ -1308,6 +1347,7 @@ async function renderOwner(slug) {
     </div>
     <div class="tabs">${tabs.map(([k, label]) => `<button class="tab ${ownerTab === k ? 'active' : ''}" data-tab="${k}">${label}</button>`).join('')}</div>
     <div id="owner-body"></div>`;
+  wireInstallBanner();
   $$('.tab').forEach((t) => t.addEventListener('click', () => { ownerTab = t.dataset.tab; renderOwner(biz.slug); }));
   const body = $('#owner-body');
   // Seção de compartilhamento na tela inicial do painel (aba Pedidos):

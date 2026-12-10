@@ -4,10 +4,16 @@
 //  - O shell (app.js, styles.css) usa rede primeiro com fallback de
 //    cache, para um deploy novo chegar sem ficar preso no cache velho.
 //  - Ícones e manifesto usam cache primeiro (quase nunca mudam).
-const CACHE = 'gas-app-v1';
+const CACHE = 'gas-app-v2';
 const PRECACHE = [
   '/', '/index.html', '/styles.css', '/app.js',
-  '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-maskable.svg',
+  '/manifest.webmanifest', '/manifest-dono.webmanifest', '/manifest-entregador.webmanifest',
+  '/icons/icon.svg', '/icons/icon-maskable.svg',
+  '/icons/icon-dono.svg', '/icons/icon-dono-maskable.svg',
+  '/icons/icon-entregador.svg', '/icons/icon-entregador-maskable.svg',
+  '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable-512.png',
+  '/icons/icon-dono-192.png', '/icons/icon-dono-512.png', '/icons/icon-dono-maskable-512.png',
+  '/icons/icon-entregador-192.png', '/icons/icon-entregador-512.png', '/icons/icon-entregador-maskable-512.png',
   '/vendor/qrcode.min.js',
 ];
 

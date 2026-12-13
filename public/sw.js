@@ -4,7 +4,7 @@
 //  - O shell (app.js, styles.css) usa rede primeiro com fallback de
 //    cache, para um deploy novo chegar sem ficar preso no cache velho.
 //  - Ícones e manifesto usam cache primeiro (quase nunca mudam).
-const CACHE = 'gas-app-v2';
+const CACHE = 'gas-app-v3';
 const PRECACHE = [
   '/', '/index.html', '/styles.css', '/app.js',
   '/manifest.webmanifest', '/manifest-dono.webmanifest', '/manifest-entregador.webmanifest',

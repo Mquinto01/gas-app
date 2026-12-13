@@ -21,6 +21,10 @@ nenhum botão ou banner de cadastro de revenda):
 - Pede botijão P13, P45 e água 20 L, na **troca** do vasilhame vazio ou
   **completo** (vasilhame novo), com entrega ou retirada e entrega
   agendada
+- Aba **Gás do Povo** para o botijão de 13 kg (mesmo P13, preço e
+  textos definidos pela revenda em Ajustes, pagamento com o cartão do
+  governo, sem Pix; estoque baixa do mesmo P13 e o financeiro separa
+  gás comum de Gás do Povo)
 - Pix com a chave da revenda e botão copiar + anexo de comprovante
   (o pedido só é confirmado depois que o dono aprova o comprovante);
   dinheiro, cartão na maquininha ou pagamento na entrega/retirada

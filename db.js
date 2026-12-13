@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS gas_businesses (
   asaas_api_key TEXT DEFAULT '', asaas_env TEXT DEFAULT 'sandbox', asaas_enabled BOOLEAN DEFAULT FALSE,
   mp_access_token TEXT DEFAULT '', mp_enabled BOOLEAN DEFAULT FALSE,
   hours_json TEXT DEFAULT '',
+  gas_povo_enabled BOOLEAN DEFAULT TRUE, gas_povo_price_cents INTEGER DEFAULT 0,
+  gas_povo_text TEXT DEFAULT '', gas_povo_payment_text TEXT DEFAULT '',
   created_at TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS gas_products (
@@ -127,12 +129,12 @@ CREATE TABLE IF NOT EXISTS gas_orders (
   status TEXT DEFAULT 'received', driver_id TEXT DEFAULT '',
   driver_token TEXT DEFAULT '',
   scheduled_for TEXT DEFAULT '',
-  loyalty_stamp_counted BOOLEAN DEFAULT FALSE,
+  loyalty_stamp_counted BOOLEAN DEFAULT FALSE, has_gas_povo BOOLEAN DEFAULT FALSE,
   created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS gas_order_items (
   id TEXT PRIMARY KEY, order_id TEXT NOT NULL, business_id TEXT NOT NULL,
-  product_id TEXT DEFAULT '', name TEXT NOT NULL, mode TEXT DEFAULT 'troca',
+  product_id TEXT DEFAULT '', name TEXT NOT NULL, mode TEXT DEFAULT 'troca', modality TEXT DEFAULT 'comum',
   unit_price_cents INTEGER DEFAULT 0, quantity INTEGER DEFAULT 1,
   line_total_cents INTEGER DEFAULT 0
 );
@@ -224,6 +226,12 @@ async function initPg() {
     ['gas_orders', `payment_note TEXT DEFAULT ''`],
     ['gas_orders', `discount_cents INTEGER DEFAULT 0`],
     ['gas_orders', `loyalty_stamp_counted BOOLEAN DEFAULT FALSE`],
+    ['gas_businesses', `gas_povo_enabled BOOLEAN DEFAULT TRUE`],
+    ['gas_businesses', `gas_povo_price_cents INTEGER DEFAULT 0`],
+    ['gas_businesses', `gas_povo_text TEXT DEFAULT ''`],
+    ['gas_businesses', `gas_povo_payment_text TEXT DEFAULT ''`],
+    ['gas_orders', `has_gas_povo BOOLEAN DEFAULT FALSE`],
+    ['gas_order_items', `modality TEXT DEFAULT 'comum'`],
   ];
   for (const [table, col] of mig) {
     const name = col.split(' ')[0];
@@ -383,8 +391,8 @@ const store = {
     return loadFile().gas_orders.filter((o) => o.business_id === businessId).length;
   },
   async paidRevenueCents(businessId) {
-    if (usePg) { const { rows } = await pool.query(`SELECT COALESCE(SUM(amount_cents),0)::int AS total FROM gas_finance_entries WHERE business_id=$1 AND kind='income' AND paid=TRUE AND category='Vendas'`, [businessId]); return rows[0].total; }
-    return loadFile().gas_finance_entries.filter((f) => f.business_id === businessId && f.kind === 'income' && f.paid && f.category === 'Vendas')
+    if (usePg) { const { rows } = await pool.query(`SELECT COALESCE(SUM(amount_cents),0)::int AS total FROM gas_finance_entries WHERE business_id=$1 AND kind='income' AND paid=TRUE AND category IN ('Vendas','Vendas — Gás do Povo')`, [businessId]); return rows[0].total; }
+    return loadFile().gas_finance_entries.filter((f) => f.business_id === businessId && f.kind === 'income' && f.paid && (f.category === 'Vendas' || f.category === 'Vendas — Gás do Povo'))
       .reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
   },
   async financeForOrder(orderId) {
@@ -459,6 +467,7 @@ const store = {
       delivery_fee_cents: 500, min_order_cents: 0,
       status: 'active', approved: true,
       loyalty_active: true, loyalty_goal: 10, loyalty_discount_pct: 10,
+      gas_povo_enabled: true, gas_povo_price_cents: 0, gas_povo_text: '', gas_povo_payment_text: '',
       created_at: now,
     };
     await this.createBusiness(demo);

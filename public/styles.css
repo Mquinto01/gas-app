@@ -326,3 +326,11 @@ body.dark-store .pill { background: rgba(0,0,0,.38); color: #f5efe8; border: 1px
   .install-banner .ib-btns { width: 100%; }
   .install-banner .ib-btns .btn { flex: 1; }
 }
+
+/* Aba Gás comum / Gás do Povo na vitrine */
+.store-tabs { display: flex; gap: 8px; margin: 14px 0; }
+.store-tab { flex: 1; border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 12px 10px; font-weight: 800; color: var(--ink); cursor: pointer; }
+.store-tab.active { background: var(--red); color: #fff; border-color: var(--red); }
+.status.gas-povo { background: #e8f5e9; color: #1b5e20; border: 1px solid #a5d6a7; }
+body.dark-store .store-tab { background: #221e1b; color: #f5efe8; border-color: rgba(245,239,232,.25); }
+body.dark-store .store-tab.active { background: var(--red); color: #fff; }

@@ -24,7 +24,7 @@ const setMasterToken = (t) => t ? localStorage.setItem(MASTER_KEY, t) : localSto
 
 // Versão do app, exibida no rodapé da página inicial e do painel do
 // dono. Para subir a versão, basta trocar esta constante.
-const APP_VERSION = '1.0';
+const APP_VERSION = '1.1';
 const appVersionText = () => `v${APP_VERSION}`;
 
 const fmt = (cents) => `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
@@ -190,7 +190,8 @@ function resetBrand() { applyBrand('#dc2626'); }
 // ---------- Estado ----------
 let currentSlug = null;
 let storefront = null; // {business, products, suspended, pending}
-let cart = {}; // productId -> {qty, mode: 'troca'|'completo'}
+let cart = {}; // chave -> {qty, mode, productId, modality: 'comum'|'gas_povo'} (Gás do Povo usa chave productId:gas_povo)
+let storeTab = 'comum'; // aba da vitrine: 'comum' | 'gas_povo'
 let pendingMode = {}; // productId -> 'troca'|'completo' escolhido nos chips antes de entrar no carrinho
 let cartType = 'delivery';
 let reorderNotice = '';
@@ -213,28 +214,49 @@ document.addEventListener('visibilitychange', () => {
 let forceOwnerLogin = false;
 let forceMasterLogin = false;
 
+function cartKey(productId, modality) { return modality === 'gas_povo' ? `${productId}:gas_povo` : String(productId); }
 function loadCart(slug) {
   try { cart = JSON.parse(localStorage.getItem(`gas_cart_${slug}`) || '{}'); } catch { cart = {}; }
+  // Carrinhos antigos (chave = productId, sem modality) continuam valendo.
+  for (const [key, c] of Object.entries(cart)) {
+    if (!c || typeof c !== 'object') { delete cart[key]; continue; }
+    c.modality = c.modality === 'gas_povo' || key.endsWith(':gas_povo') ? 'gas_povo' : 'comum';
+    c.productId = c.productId || key.replace(/:gas_povo$/, '');
+    c.mode = c.modality === 'gas_povo' ? 'troca' : (c.mode || 'troca');
+    c.qty = Math.max(1, Math.min(20, Number(c.qty) || 1));
+  }
+}
+function gasPovoCfg() {
+  const b = storefront && storefront.business;
+  return (b && b.gasPovo) || { enabled: false, price_cents: 0, text: '', payment_text: '' };
+}
+function itemLabel(i) {
+  return `${i.quantity}× ${esc(i.name)} (${i.modality === 'gas_povo' ? 'Gás do Povo — troca' : (i.mode === 'completo' ? 'completo' : 'troca')})`;
+}
+function gasPovoBadge(o) {
+  const has = o && (o.has_gas_povo === true || (o.items || []).some((i) => i.modality === 'gas_povo'));
+  return has ? ' <span class="status gas-povo">🏛️ Gás do Povo</span>' : '';
 }
 function saveCart(slug) {
   localStorage.setItem(`gas_cart_${slug}`, JSON.stringify(cart));
 }
 function cartCount() { return Object.values(cart).reduce((s, c) => s + (c.qty || 0), 0); }
-function productPrice(p, mode) {
+function productPrice(p, mode, modality) {
+  if (modality === 'gas_povo') return Number(gasPovoCfg().price_cents || 0);
   return mode === 'completo' ? Number(p.price_full_cents) : Number(p.price_exchange_cents);
 }
 function cartSubtotal() {
   if (!storefront) return 0;
   const byId = Object.fromEntries(storefront.products.map((p) => [p.id, p]));
   let total = 0;
-  for (const [id, c] of Object.entries(cart)) {
-    const p = byId[id]; if (!p) continue;
-    total += productPrice(p, c.mode || 'troca') * c.qty;
+  for (const c of Object.values(cart)) {
+    const p = byId[c.productId]; if (!p) continue;
+    total += productPrice(p, c.mode || 'troca', c.modality) * c.qty;
   }
   return total;
 }
 const KIND_LABEL = { p13: 'Botijões P13', p45: 'Botijões P45', agua: 'Água mineral', outro: 'Outros produtos' };
-const PAY_LABEL = { pix: 'Pix', pix_qr: 'Pix (QR code)', card_online: 'Cartão online', dinheiro: 'Dinheiro', cartao: 'Cartão (maquininha)', na_entrega: 'Pagar na entrega' };
+const PAY_LABEL = { pix: 'Pix', pix_qr: 'Pix (QR code)', card_online: 'Cartão online', dinheiro: 'Dinheiro', cartao: 'Cartão (maquininha)', na_entrega: 'Pagar na entrega', gas_povo_cartao: 'Gás do Povo — cartão do governo' };
 const WEEK_DAY_LABEL = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
 const STATUS_LABEL = { received: 'Recebido', preparing: 'Em preparo', ready: 'Pronto para retirada', out: 'Saiu para entrega', done: 'Concluído', cancelled: 'Cancelado' };
 const PAY_STATUS_LABEL = { pending: 'Pagamento pendente', receipt_sent: 'Comprovante enviado', paid: 'Pago', rejected: 'Comprovante rejeitado' };
@@ -301,7 +323,7 @@ async function renderDriverPage(token) {
     const mapsUrl = addr ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}` : '';
     const canOut = o.type === 'delivery' && (o.status === 'preparing' || o.status === 'ready');
     const canDone = o.status === 'out';
-    const canPaid = o.payment_status === 'pending' && ['dinheiro', 'cartao', 'na_entrega'].includes(o.payment_method);
+    const canPaid = o.payment_status === 'pending' && ['dinheiro', 'cartao', 'na_entrega', 'gas_povo_cartao'].includes(o.payment_method);
     app.innerHTML = `
       ${shouldShowInstallBanner() ? installBannerHtml('entregador') : ''}
       <div class="card">
@@ -311,10 +333,11 @@ async function renderDriverPage(token) {
         <p><strong>${esc(o.customer_name)}</strong>${o.customer_phone ? ` · ${esc(o.customer_phone)} <a class="btn ghost small" href="tel:${esc(String(o.customer_phone).replace(/\D/g, ''))}">📞 Ligar</a>` : ''}</p>
         ${o.type === 'delivery' && addr ? `<p>📍 ${esc(addr)}${o.address.reference ? ` (${esc(o.address.reference)})` : ''}<br><a class="btn ghost small" href="${mapsUrl}" target="_blank" rel="noopener">Abrir no mapa</a></p>` : '<p>🏪 Retirada no balcão</p>'}
         ${o.notes ? `<p>Obs.: ${esc(o.notes)}</p>` : ''}
-        <p>${(o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>')}</p>
+        <p>${(o.items || []).map((i) => itemLabel(i)).join('<br>')}</p>
         ${o.delivery_fee_cents ? `<p>Taxa de entrega: ${fmt(o.delivery_fee_cents)}</p>` : ''}
         <p><strong>Total: ${fmt(o.total_cents)}</strong></p>
-        <p>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b> — <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
+        <p>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b>${gasPovoBadge(o)} — <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
+        ${o.has_gas_povo && o.gas_povo_payment_text ? `<p class="muted">${esc(o.gas_povo_payment_text)}</p>` : ''}
         <p>Status: <span class="status ${o.status}">${esc(STATUS_LABEL[o.status] || o.status)}</span></p>
         <div class="kbd-row" style="margin-top:12px">
           ${canOut ? '<button class="btn" id="btn-driver-out">Saiu para entrega</button>' : ''}
@@ -447,7 +470,7 @@ async function loadDriverDeliveries() {
       ${driverName ? `<p><strong>${esc(driverName)}</strong></p>` : '<p class="low">Esse WhatsApp não está cadastrado como entregador nesta revenda. Confira o número ou peça ao dono da revenda para cadastrar você.</p>'}
       ${deliveries.length ? deliveries.map((o) => {
         const addr = o.address ? [o.address.street, o.address.number, o.address.complement, o.address.neighborhood].filter(Boolean).join(', ') : '';
-        const items = (o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>');
+        const items = (o.items || []).map((i) => itemLabel(i)).join('<br>');
         return `<div class="card order-card">
           <div class="head">
             <strong>Pedido #${o.number}</strong>
@@ -821,13 +844,35 @@ async function renderStorefront(slug) {
       </div>
       ${b.whatsapp ? `<p><a class="btn ghost small" href="${waLink(b.whatsapp, `Olá! Quero pedir gás na ${b.name}.`)}" target="_blank" rel="noopener">💬 Chamar no WhatsApp</a></p>` : ''}
     </div>
+    ${b.gasPovo && b.gasPovo.enabled ? `
+    <div class="store-tabs" role="tablist" aria-label="Modalidade do gás">
+      <button type="button" class="store-tab ${storeTab === 'comum' ? 'active' : ''}" data-store-tab="comum">🔥 Gás comum</button>
+      <button type="button" class="store-tab ${storeTab === 'gas_povo' ? 'active' : ''}" data-store-tab="gas_povo">🏛️ Gás do Povo</button>
+    </div>` : ''}
+    <div id="store-comum" class="${storeTab === 'gas_povo' && b.gasPovo && b.gasPovo.enabled ? 'hidden' : ''}">
     ${order.filter((k) => (groups[k] || []).length).map((k) => `
       <div class="card">
         <h2>${esc(KIND_LABEL[k] || k)}</h2>
         ${groups[k].map((p) => productCard(p)).join('')}
       </div>`).join('') || '<div class="card"><p class="muted">Nenhum produto disponível no momento.</p></div>'}
+    </div>
+    ${b.gasPovo && b.gasPovo.enabled ? `
+    <div id="store-gas-povo" class="${storeTab === 'gas_povo' ? '' : 'hidden'}">
+      <div class="card">
+        <h2>🏛️ Gás do Povo — botijão de 13 kg</h2>
+        <p class="muted">É o mesmo botijão P13, comprado com o cartão do governo.${b.gasPovo.payment_text ? ` ${esc(b.gasPovo.payment_text)}` : ''}</p>
+        ${b.gasPovo.text ? `<p>${esc(b.gasPovo.text)}</p>` : ''}
+        ${(groups.p13 || []).length ? (groups.p13 || []).map((p) => gasPovoCard(p)).join('') : '<p class="muted">O botijão P13 está indisponível no momento.</p>'}
+      </div>
+    </div>` : ''}
     <div id="cart-bar-slot"></div>
-    <p class="footer-note">Pedidos da ${esc(b.name)} — pague por Pix ou na entrega</p>`;
+    <p class="footer-note">Pedidos da ${esc(b.name)} — pague por Pix, na entrega ou com o cartão do governo no Gás do Povo · ${appVersionText()}</p>`;
+  $$('[data-store-tab]').forEach((btn) => btn.addEventListener('click', () => {
+    storeTab = btn.dataset.storeTab;
+    $$('[data-store-tab]').forEach((x) => x.classList.toggle('active', x.dataset.storeTab === storeTab));
+    const comum = $('#store-comum'); if (comum) comum.classList.toggle('hidden', storeTab !== 'comum');
+    const povo = $('#store-gas-povo'); if (povo) povo.classList.toggle('hidden', storeTab !== 'gas_povo');
+  }));
   tapCounter($('#store-head'), 5, () => { forceOwnerLogin = true; location.hash = `#gestao-${slug}`; });
   wireInstallBanner();
   renderCartBar();
@@ -854,6 +899,28 @@ function productCard(p) {
     </div>
   </div>`;
 }
+function gasPovoCard(p) {
+  const cfg = gasPovoCfg();
+  const key = cartKey(p.id, 'gas_povo');
+  const inCart = cart[key];
+  const out = Number(p.stock_full || 0) <= 0;
+  const noPrice = Number(cfg.price_cents || 0) <= 0;
+  const img = p.image_url ? `<img src="${esc(p.image_url)}" alt="">` : '';
+  return `<div class="menu-item ${out || noPrice ? 'unavailable' : ''}" data-card-id="${key}" ${out || noPrice ? '' : `data-add-card="${key}"`}>
+    ${img}
+    <div class="info">
+      <strong>${esc(p.name)} — Gás do Povo</strong>
+      <p class="muted">Troca do vazio · pagamento com o cartão do governo</p>
+      ${out ? '<p class="low">Esgotado no momento</p>'
+        : noPrice ? '<p class="low">Preço a definir pela revenda — fale com a revenda.</p>'
+        : `<p class="price">${fmt(cfg.price_cents)} (Gás do Povo, na troca)</p>`}
+    </div>
+    <div class="qty">
+      ${inCart ? `<button data-dec="${key}" aria-label="Remover um">−</button><strong>${inCart.qty}</strong><button data-inc="${key}" aria-label="Adicionar um">+</button>`
+        : `<button data-add="${key}" ${out || noPrice ? 'disabled' : ''} aria-label="Adicionar">+</button>`}
+    </div>
+  </div>`;
+}
 function renderCartBar() {
   const slot = $('#cart-bar-slot');
   if (!slot) return;
@@ -869,24 +936,26 @@ function renderCartBar() {
 // buscava a vitrine de novo e reconstruía todo o DOM (o piscar a cada
 // clique). Os handlers são delegados no document, então trocar o HTML
 // interno de .qty não perde nenhum listener.
-function refreshProductCard(id) {
+function refreshProductCard(key) {
   if (!storefront) return;
-  const p = (storefront.products || []).find((x) => String(x.id) === String(id));
-  const card = document.querySelector(`[data-card-id="${id}"]`);
+  const productId = String(key).replace(/:gas_povo$/, '');
+  const modality = String(key).endsWith(':gas_povo') ? 'gas_povo' : 'comum';
+  const p = (storefront.products || []).find((x) => String(x.id) === productId);
+  const card = document.querySelector(`[data-card-id="${key}"]`);
   if (!p || !card) return;
-  const inCart = cart[id];
-  const mode = (inCart && inCart.mode) || pendingMode[id] || 'troca';
+  const inCart = cart[key];
+  const mode = modality === 'gas_povo' ? 'troca' : ((inCart && inCart.mode) || pendingMode[productId] || 'troca');
   card.querySelectorAll('[data-mode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
   const priceEl = card.querySelector('.price');
-  if (priceEl) priceEl.textContent = `${fmt(productPrice(p, mode))} ${mode === 'troca' ? '(na troca)' : '(completo)'}`;
+  if (priceEl) priceEl.textContent = modality === 'gas_povo' ? `${fmt(productPrice(p, mode, modality))} (Gás do Povo, na troca)` : `${fmt(productPrice(p, mode))} ${mode === 'troca' ? '(na troca)' : '(completo)'}`;
   const qtyEl = card.querySelector('.qty');
   if (qtyEl) {
     const out = Number(p.stock_full || 0) <= 0;
     qtyEl.innerHTML = inCart
-      ? `<button data-dec="${p.id}" aria-label="Remover um">−</button><strong>${inCart.qty}</strong><button data-inc="${p.id}" aria-label="Adicionar um">+</button>`
-      : `<button data-add="${p.id}" ${out ? 'disabled' : ''} aria-label="Adicionar">+</button>`;
+      ? `<button data-dec="${key}" aria-label="Remover um">−</button><strong>${inCart.qty}</strong><button data-inc="${key}" aria-label="Adicionar um">+</button>`
+      : `<button data-add="${key}" ${out ? 'disabled' : ''} aria-label="Adicionar">+</button>`;
   }
   renderCartBar();
 }
@@ -903,9 +972,11 @@ document.addEventListener('click', (e) => {
   }
   const add = e.target.closest('[data-add]');
   if (add && storefront) {
-    const id = add.dataset.add;
-    cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' };
-    saveCart(currentSlug); refreshProductCard(id);
+    const key = add.dataset.add;
+    const productId = key.replace(/:gas_povo$/, '');
+    const modality = key.endsWith(':gas_povo') ? 'gas_povo' : 'comum';
+    cart[key] = { qty: 1, productId, modality, mode: modality === 'gas_povo' ? 'troca' : (pendingMode[productId] || 'troca') };
+    saveCart(currentSlug); refreshProductCard(key);
     return;
   }
   const inc = e.target.closest('[data-inc]');
@@ -928,10 +999,12 @@ document.addEventListener('click', (e) => {
   // antes, só o botãozinho "+" funcionava e o toque no produto não fazia nada.
   const card = e.target.closest('[data-add-card]');
   if (card && storefront) {
-    const id = card.dataset.addCard;
-    if (cart[id]) { cart[id].qty = Math.min(20, cart[id].qty + 1); }
-    else { cart[id] = { qty: 1, mode: pendingMode[id] || 'troca' }; }
-    saveCart(currentSlug); refreshProductCard(id);
+    const key = card.dataset.addCard;
+    const productId = key.replace(/:gas_povo$/, '');
+    const modality = key.endsWith(':gas_povo') ? 'gas_povo' : 'comum';
+    if (cart[key]) { cart[key].qty = Math.min(20, cart[key].qty + 1); }
+    else { cart[key] = { qty: 1, productId, modality, mode: modality === 'gas_povo' ? 'troca' : (pendingMode[productId] || 'troca') }; }
+    saveCart(currentSlug); refreshProductCard(key);
   }
 });
 
@@ -940,10 +1013,12 @@ function openCheckout() {
   if (!storefront) return;
   const b = storefront.business;
   const byId = Object.fromEntries(storefront.products.map((p) => [p.id, p]));
-  const lines = Object.entries(cart).map(([id, c]) => {
-    const p = byId[id]; if (!p) return null;
-    return { p, c, unit: productPrice(p, c.mode || 'troca') };
+  const lines = Object.values(cart).map((c) => {
+    const p = byId[c.productId]; if (!p) return null;
+    return { p, c, unit: productPrice(p, c.mode || 'troca', c.modality) };
   }).filter(Boolean);
+  const hasGasPovo = lines.some((l) => l.c.modality === 'gas_povo');
+  const hasComum = lines.some((l) => l.c.modality !== 'gas_povo');
   if (!lines.length) { toast('O carrinho está vazio.'); return; }
   const subtotal = lines.reduce((s, l) => s + l.unit * l.c.qty, 0);
   const fee = cartType === 'delivery' ? Number(b.delivery_fee_cents || 0) : 0;
@@ -958,7 +1033,8 @@ function openCheckout() {
     <h3>Finalizar pedido — ${esc(b.name)}</h3>
     ${reorderNotice ? `<div class="alert info">${esc(reorderNotice)}</div>` : ''}
     ${closedNow ? `<div class="alert warn">⏰ Fora do horário de atendimento — só pedido agendado.</div>` : ''}
-    ${lines.map((l) => `<div class="cart-line"><span>${l.c.qty}× ${esc(l.p.name)} (${l.c.mode === 'completo' ? 'completo' : 'troca'})</span><span>${fmt(l.unit * l.c.qty)}</span></div>`).join('')}
+    ${lines.map((l) => `<div class="cart-line"><span>${l.c.qty}× ${esc(l.p.name)} (${l.c.modality === 'gas_povo' ? 'Gás do Povo — troca' : (l.c.mode === 'completo' ? 'completo' : 'troca')})</span><span>${fmt(l.unit * l.c.qty)}</span></div>`).join('')}
+    ${hasGasPovo ? `<div class="alert info">🏛️ <strong>Gás do Povo:</strong> pagamento com o cartão do governo${b.gasPovo && b.gasPovo.payment_text ? ` — ${esc(b.gasPovo.payment_text)}` : ''}. Sem Pix neste pedido.</div>` : ''}
     <div class="cart-line"><span>Subtotal</span><span>${fmt(subtotal)}</span></div>
     <div class="cart-line" id="co-discount-line" style="display:none"><span>Cupom <span id="co-discount-code"></span></span><span id="co-discount-value" style="color:var(--green)"></span></div>
     <div class="cart-line"><span>Taxa de entrega</span><span>${cartType === 'delivery' ? fmt(fee) : '—'}</span></div>
@@ -969,9 +1045,9 @@ function openCheckout() {
       <input name="customerName" required maxlength="80" placeholder="Seu nome">
       <label>WhatsApp</label>
       <input name="customerPhone" required minlength="8" maxlength="20" placeholder="(22) 99999-9999" inputmode="tel">
-      <label>Cupom de desconto</label>
+      ${hasComum ? `<label>Cupom de desconto${hasGasPovo ? ' (vale só para o gás comum)' : ''}</label>
       <div class="row"><input id="co-coupon" placeholder="Digite o código do cupom" style="flex:2"><button type="button" class="btn" id="apply-coupon" style="flex:0 0 auto">Aplicar</button></div>
-      <div id="coupon-msg"></div>
+      <div id="coupon-msg"></div>` : ''}
       <label>Como quer receber?</label>
       <div class="row">
         <button type="button" class="chip ${cartType === 'delivery' ? 'active' : ''}" id="ct-delivery">🛵 Entrega</button>
@@ -1001,14 +1077,18 @@ function openCheckout() {
         </div>
       </div>
       <label>Pagamento</label>
-      <select name="paymentMethod">
+      ${hasGasPovo ? `<select name="paymentMethod">
+        <option value="gas_povo_cartao" selected>Gás do Povo — cartão do governo</option>
+      </select>
+      <p class="muted"><small>O pagamento do Gás do Povo é feito com o cartão do governo${b.gasPovo && b.gasPovo.payment_text ? `: ${esc(b.gasPovo.payment_text)}` : ''}.</small></p>`
+      : `<select name="paymentMethod">
         <option value="pix">Pix ${b.pix_key ? '' : '(indisponível — revenda sem chave Pix)'}</option>
         <option value="pix_qr" ${b.pixGateway ? '' : 'disabled'}>Pix com QR code ${b.pixGateway ? '' : '(indisponível — gateway não configurado)'}</option>
         <option value="card_online" ${b.cardGateway ? '' : 'disabled'}>Cartão online ${b.cardGateway ? '' : '(indisponível — gateway não configurado)'}</option>
         <option value="dinheiro">Dinheiro</option>
         <option value="cartao">Cartão (maquininha)</option>
         <option value="na_entrega">${payLabel}</option>
-      </select>
+      </select>`}
       <label>Observações</label>
       <textarea name="notes" maxlength="300" rows="2" placeholder="Ex.: tocar a campainha duas vezes"></textarea>
       <div id="checkout-msg"></div>
@@ -1069,13 +1149,14 @@ function openCheckout() {
       return true;
     } catch (err) { msg.innerHTML = `<div class="alert err">${esc(err.message)}</div>`; return false; }
   };
-  $('#apply-coupon').addEventListener('click', () => applyCoupon($('#co-coupon').value.trim()));
+  const applyCouponBtn = $('#apply-coupon');
+  if (applyCouponBtn) applyCouponBtn.addEventListener('click', () => applyCoupon($('#co-coupon').value.trim()));
   $('#checkout-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const msg = $('#checkout-msg');
     msg.innerHTML = '';
-    const items = Object.entries(cart).map(([productId, c]) => ({ productId, qty: c.qty, mode: c.mode || 'troca' }));
+    const items = Object.values(cart).map((c) => ({ productId: c.productId, qty: c.qty, mode: c.mode || 'troca', modality: c.modality || 'comum' }));
     try {
       const data = await api('/api/public/orders', {
         method: 'POST',
@@ -1108,7 +1189,7 @@ function openCheckout() {
   });
   // Cupom aplicado antes de trocar Entrega/Retirada (que reabre o
   // checkout): restaura, revalidado contra o subtotal atual.
-  if (prevCoupon) {
+  if (prevCoupon && hasComum && $('#co-coupon')) {
     $('#co-coupon').value = prevCoupon.code;
     applyCoupon(prevCoupon.code);
   }
@@ -1149,7 +1230,9 @@ function showOrderSuccess(data) {
       <input type="file" id="receipt-file" accept="image/png,image/jpeg,image/webp,application/pdf">
       <button class="btn ghost block" id="btn-send-receipt" style="margin-top:8px">Enviar comprovante</button>
       <div id="receipt-msg"></div>`
-      : `<p class="muted">Pagamento: ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} — pague ${o.type === 'delivery' ? 'na entrega' : 'na retirada'}.</p>`}
+      : o.payment_method === 'gas_povo_cartao'
+        ? `<div class="alert info">🏛️ <strong>Gás do Povo:</strong> pague com o cartão do governo ${o.type === 'delivery' ? 'na entrega' : 'na retirada'}${storefront && storefront.business.gasPovo && storefront.business.gasPovo.payment_text ? ` — ${esc(storefront.business.gasPovo.payment_text)}` : ''}.</div>`
+        : `<p class="muted">Pagamento: ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} — pague ${o.type === 'delivery' ? 'na entrega' : 'na retirada'}.</p>`}
     <button class="btn block" id="btn-track-order" style="margin-top:12px">Acompanhar meu pedido</button>`);
   const copyBtn = $('#btn-copy-pix');
   if (copyBtn) copyBtn.addEventListener('click', () => copyText(pix.key, 'Chave Pix copiada!'));
@@ -1245,13 +1328,14 @@ function orderTimeline(o) {
     </div>`).join('')}</div>`;
 }
 function orderCard(o, isClient) {
-  const items = (o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>');
+  const items = (o.items || []).map((i) => itemLabel(i)).join('<br>');
   return `<div class="card order-card ${o.scheduled_for ? 'scheduled' : ''}">
     <div class="head">
       <strong>Pedido #${o.number}</strong>
       <span class="status ${o.status}">${esc(STATUS_LABEL[o.status] || o.status)}</span>
     </div>
     ${o.scheduled_for ? `<p><span class="status scheduled">📅 Agendado</span></p>` : ''}
+    ${gasPovoBadge(o) ? `<p>${gasPovoBadge(o)}</p>` : ''}
     ${orderTimeline(o)}
     <p>${items}</p>
     <p class="muted">${o.type === 'delivery' ? '🛵 Entrega' : '🏪 Retirada'} · ${esc(PAY_LABEL[o.payment_method] || o.payment_method)} · <span class="status pay-${o.payment_status}">${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</span></p>
@@ -1292,7 +1376,8 @@ document.addEventListener('click', async (e) => {
       for (const it of o.items || []) {
         const p = byId[it.product_id];
         if (!p || p.available === false) { missing.push(it.name); continue; }
-        cart[p.id] = { qty: Math.min(20, Number(it.quantity) || 1), mode: it.mode || 'troca' };
+        const modality = it.modality === 'gas_povo' ? 'gas_povo' : 'comum';
+        cart[cartKey(p.id, modality)] = { qty: Math.min(20, Number(it.quantity) || 1), productId: p.id, modality, mode: modality === 'gas_povo' ? 'troca' : (it.mode || 'troca') };
       }
       saveCart(currentSlug);
       closeModal();
@@ -1545,7 +1630,7 @@ function orderTicketHtml(o, business) {
       ${o.discount_cents ? `<div class="tk-line"><span>Subtotal</span><span>${fmt(o.subtotal_cents)}</span></div><div class="tk-line"><span>Desconto${o.coupon_code ? ` (cupom ${esc(o.coupon_code)})` : ''}</span><span>− ${fmt(o.discount_cents)}</span></div>` : ''}
       ${o.delivery_fee_cents ? `<div class="tk-line"><span>Taxa de entrega</span><span>${fmt(o.delivery_fee_cents)}</span></div>` : ''}
       <div class="tk-line tk-total"><span>TOTAL</span><span>${fmt(o.total_cents)}</span></div>
-      <div>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b> — ${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</div>
+      <div>Pagamento: <b>${esc(PAY_LABEL[o.payment_method] || o.payment_method)}</b>${o.has_gas_povo ? ' — GÁS DO POVO' : ''} — ${esc(PAY_STATUS_LABEL[o.payment_status] || o.payment_status)}</div>
       ${o.notes ? `<div>Obs. do pedido: ${esc(o.notes)}</div>` : ''}
       <div class="tk-sep"></div>
       <div class="tk-center tk-small">Impresso em ${esc(new Date().toLocaleString('pt-BR'))}</div>
@@ -1573,11 +1658,15 @@ async function renderOwnerOrders(body, biz) {
       ownerOrdersSig = sig;
       const drivers = data.drivers || [];
       const byId = Object.fromEntries(drivers.map((d) => [d.id, d]));
-      const scheduled = orders.filter((o) => o.scheduled_for && o.status !== 'done' && o.status !== 'cancelled');
-      const active = orders.filter((o) => !o.scheduled_for && o.status !== 'done' && o.status !== 'cancelled');
-      const done = orders.filter((o) => o.status === 'done' || o.status === 'cancelled');
+      const povoFilter = body.dataset.povoFilter || 'todos';
+      const matchPovo = (o) => povoFilter === 'todos'
+        || (povoFilter === 'gas_povo' && (o.has_gas_povo === true || (o.items || []).some((i) => i.modality === 'gas_povo')))
+        || (povoFilter === 'comum' && !(o.has_gas_povo === true || (o.items || []).some((i) => i.modality === 'gas_povo')));
+      const scheduled = orders.filter((o) => matchPovo(o) && o.scheduled_for && o.status !== 'done' && o.status !== 'cancelled');
+      const active = orders.filter((o) => matchPovo(o) && !o.scheduled_for && o.status !== 'done' && o.status !== 'cancelled');
+      const done = orders.filter((o) => matchPovo(o) && (o.status === 'done' || o.status === 'cancelled'));
       const card = (o) => {
-        const items = (o.items || []).map((i) => `${i.quantity}× ${esc(i.name)} (${i.mode === 'completo' ? 'completo' : 'troca'})`).join('<br>');
+        const items = (o.items || []).map((i) => itemLabel(i)).join('<br>');
         const nextBtns = {
           received: [['preparing', 'Iniciar preparo']],
           preparing: o.type === 'delivery' ? [['out', 'Saiu p/ entrega']] : [['ready', 'Marcar pronto']],
@@ -1587,6 +1676,7 @@ async function renderOwnerOrders(body, biz) {
         return `<div class="card order-card ${o.scheduled_for ? 'scheduled' : ''}">
           <div class="head"><strong>Pedido #${o.number}</strong><span class="status ${o.status}">${esc(STATUS_LABEL[o.status] || o.status)}</span></div>
           ${o.scheduled_for ? `<p><span class="status scheduled">📅 Agendado</span></p>` : ''}
+          ${gasPovoBadge(o) ? `<p>${gasPovoBadge(o)}</p>` : ''}
           <p><strong>${esc(o.customer_name)}</strong> · ${esc(o.customer_phone)} ${o.customer_phone ? `<a class="btn ghost small" href="${waLink(o.customer_phone, `Olá ${o.customer_name}! Aqui é da ${biz.name} — sobre o seu pedido #${o.number}.`)}" target="_blank" rel="noopener">💬 WhatsApp</a>` : ''}</p>
           <p>${items}</p>
           <p class="muted">${o.type === 'delivery' ? `🛵 Entrega — ${esc([o.address_json?.street, o.address_json?.number, o.address_json?.neighborhood].filter(Boolean).join(', '))}` : '🏪 Retirada'}</p>
@@ -1623,6 +1713,11 @@ async function renderOwnerOrders(body, biz) {
         </div>`;
       };
       body.innerHTML = `
+        <div class="row" style="margin-bottom:10px">
+          <button class="chip ${povoFilter === 'todos' ? 'active' : ''}" data-povo-filter="todos">Todos os pedidos</button>
+          <button class="chip ${povoFilter === 'comum' ? 'active' : ''}" data-povo-filter="comum">🔥 Gás comum</button>
+          <button class="chip ${povoFilter === 'gas_povo' ? 'active' : ''}" data-povo-filter="gas_povo">🏛️ Gás do Povo</button>
+        </div>
         ${scheduled.length ? `<h3>📅 Agendados</h3><div class="orders-grid">${scheduled.map(card).join('')}</div>` : ''}
         <h3>Pedidos em aberto</h3>
         ${active.length ? `<div class="orders-grid">${active.map(card).join('')}</div>` : '<p class="muted">Nenhum pedido em aberto.</p>'}
@@ -1634,6 +1729,8 @@ async function renderOwnerOrders(body, biz) {
   clearInterval(ownerOrdersTimer);
   ownerOrdersTimer = setInterval(load, 20000);
   body.addEventListener('click', async (e) => {
+    const pf = e.target.closest('[data-povo-filter]');
+    if (pf) { body.dataset.povoFilter = pf.dataset.povoFilter; await load({ silent: true }); return; }
     const st = e.target.closest('[data-order-status]');
     if (st) {
       const [id, status] = st.dataset.orderStatus.split(':');
@@ -2078,11 +2175,14 @@ async function renderOwnerFinance(body, biz) {
   const data = await apiAuth('/api/owner/finance');
   const entries = data.entries || [];
   const income = entries.filter((e) => e.kind === 'income' && e.paid).reduce((s, e) => s + Number(e.amount_cents || 0), 0);
+  const incomePovo = entries.filter((e) => e.kind === 'income' && e.paid && e.category === 'Vendas — Gás do Povo').reduce((s, e) => s + Number(e.amount_cents || 0), 0);
+  const incomeComum = entries.filter((e) => e.kind === 'income' && e.paid && e.category === 'Vendas').reduce((s, e) => s + Number(e.amount_cents || 0), 0);
   const expense = entries.filter((e) => e.kind === 'expense' && e.paid).reduce((s, e) => s + Number(e.amount_cents || 0), 0);
   body.innerHTML = `
     <div class="card">
       <h3>Financeiro</h3>
       <p>Receitas pagas: <strong style="color:var(--green)">${fmt(income)}</strong> · Despesas pagas: <strong style="color:#b00020">${fmt(expense)}</strong> · Saldo: <strong>${fmt(income - expense)}</strong></p>
+      <p class="muted">Vendas de gás comum: <strong>${fmt(incomeComum)}</strong> · 🏛️ Vendas Gás do Povo: <strong>${fmt(incomePovo)}</strong></p>
       <button class="btn" id="btn-new-entry">＋ Lançamento manual</button>
       <div class="table-wrap"><table style="margin-top:12px">
         <thead><tr><th>Descrição</th><th>Valor</th><th>Vencimento</th><th>Pago</th><th></th></tr></thead>
@@ -2237,6 +2337,7 @@ async function renderOwnerReports(body, biz) {
             <p>Vendas: <strong>${fmt(s.total_cents)}</strong> · Já pago: <strong>${fmt(s.paid_cents)}</strong></p>
             <p>Ticket médio: <strong>${fmt(s.avg_ticket_cents)}</strong></p>
             <p>Descontos (cupons/fidelidade): <strong>${fmt(s.discount_cents)}</strong> · Taxas de entrega: <strong>${fmt(s.delivery_fee_cents)}</strong></p>
+            <p>🔥 Gás comum e demais: <strong>${fmt(s.gas_comum_cents || 0)}</strong> · 🏛️ Gás do Povo: <strong>${fmt(s.gas_povo_cents || 0)}</strong></p>
             <p>Entrega: <strong>${s.by_type.delivery || 0}</strong> · Retirada: <strong>${s.by_type.pickup || 0}</strong></p>
           </div>
           <div class="card"><h3>Mais vendidos</h3>
@@ -2690,6 +2791,22 @@ async function renderOwnerSettings(body, biz) {
         </form>
       </div>
       <div class="card">
+        <h3>🏛️ Gás do Povo (botijão de 13 kg)</h3>
+        <p class="muted">Mesmo botijão P13 do gás comum, vendido na aba Gás do Povo da página do cliente e pago com o cartão do governo. O estoque baixa do mesmo P13. Defina aqui o preço e os textos que o cliente vê.</p>
+        <form id="gas-povo-form">
+          <label><input type="checkbox" name="gas_povo_enabled" ${biz.gas_povo_enabled !== false ? 'checked' : ''} style="width:auto"> Mostrar a aba Gás do Povo para o cliente</label>
+          <label>Preço do P13 no Gás do Povo — troca (R$)</label>
+          <input name="gas_povo_price" type="number" step="0.01" min="0" value="${(Number(biz.gas_povo_price_cents || 0) / 100).toFixed(2)}">
+          <p class="muted"><small>Enquanto o preço estiver zerado, o cliente vê a aba, mas não consegue pedir.</small></p>
+          <label>Texto para o cliente (opcional)</label>
+          <textarea name="gas_povo_text" rows="2" maxlength="300" placeholder="Ex.: tenha o cartão do governo em mãos na entrega.">${esc(biz.gas_povo_text || '')}</textarea>
+          <label>Como você recebe (opcional)</label>
+          <input name="gas_povo_payment_text" maxlength="160" value="${esc(biz.gas_povo_payment_text || '')}" placeholder="Ex.: cartão do governo na maquininha, na entrega">
+          <div id="gas-povo-msg"></div>
+          <button class="btn block" type="submit" style="margin-top:12px">Salvar Gás do Povo</button>
+        </form>
+      </div>
+      <div class="card">
         <h3>Horário de funcionamento</h3>
         <p class="muted">Fora do horário, a loja avisa e só aceita pedido agendado. Desativado = sempre aberto.</p>
         <form id="hours-form">
@@ -2760,6 +2877,16 @@ async function renderOwnerSettings(body, biz) {
       loyalty_goal: fd.get('loyalty_goal'),
       loyalty_discount_pct: fd.get('loyalty_discount_pct'),
     }, '#fees-msg');
+  });
+  $('#gas-povo-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await saveProfile({
+      gas_povo_enabled: fd.get('gas_povo_enabled') === 'on',
+      gas_povo_price_cents: Math.round(parseFloat(fd.get('gas_povo_price') || '0') * 100),
+      gas_povo_text: fd.get('gas_povo_text'),
+      gas_povo_payment_text: fd.get('gas_povo_payment_text'),
+    }, '#gas-povo-msg');
   });
   $('#hours-form').addEventListener('submit', async (e) => {
     e.preventDefault();

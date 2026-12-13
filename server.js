@@ -131,8 +131,20 @@ function publicBusiness(b) {
   rest.brand_color = validBrandColor(rest.brand_color) ? rest.brand_color : DEFAULT_BRAND_COLOR;
   return rest;
 }
+// Gás do Povo: mesmo botijão P13, modalidade separada do gás comum,
+// com preço e textos próprios definidos pela revenda (o app não
+// inventa regra, valor nem elegibilidade do programa).
+function gasPovoConfig(b) {
+  return {
+    enabled: b.gas_povo_enabled !== false,
+    price_cents: Math.max(0, Number(b.gas_povo_price_cents) || 0),
+    text: String(b.gas_povo_text || ''),
+    payment_text: String(b.gas_povo_payment_text || ''),
+  };
+}
 function storefrontBusiness(b) {
   const p = publicBusiness(b);
+  p.gasPovo = gasPovoConfig(b);
   p.pixConfigured = Boolean(b.pix_key);
   p.loyalty = publicLoyalty(b);
   // O cliente só precisa saber SE o gateway está ativo — nunca a chave.
@@ -647,13 +659,34 @@ async function awardLoyaltyStamp(biz, order) {
 async function recordOrderRevenue(order) {
   const existing = await store.financeForOrder(order.id);
   if (existing) return existing;
-  return store.create('gas_finance_entries', {
-    id: store.uid('fin'), business_id: order.business_id, kind: 'income',
-    description: `Pedido #${order.number} — ${order.customer_name}`,
-    category: 'Vendas', amount_cents: Number(order.total_cents) || 0,
-    due_date: store.todayStr(), paid: true, order_id: order.id,
-    created_at: new Date().toISOString(),
-  });
+  // Financeiro separado para conferência: itens Gás do Povo lançam na
+  // categoria própria; o restante (gás comum, taxa e descontos) em
+  // Vendas. A soma dos lançamentos é sempre o total do pedido.
+  const items = (await store.listSafe('gas_order_items', order.business_id)).filter((i) => i.order_id === order.id);
+  const povoCents = items.filter((i) => i.modality === 'gas_povo')
+    .reduce((sum, i) => sum + (Number(i.line_total_cents) || 0), 0);
+  const total = Number(order.total_cents) || 0;
+  const comumCents = total - povoCents;
+  const now = new Date().toISOString();
+  let first = null;
+  if (povoCents > 0) {
+    first = await store.create('gas_finance_entries', {
+      id: store.uid('fin'), business_id: order.business_id, kind: 'income',
+      description: `Pedido #${order.number} — Gás do Povo — ${order.customer_name}`,
+      category: 'Vendas — Gás do Povo', amount_cents: povoCents,
+      due_date: store.todayStr(), paid: true, order_id: order.id, created_at: now,
+    });
+  }
+  if (comumCents > 0 || povoCents === 0) {
+    const entry = await store.create('gas_finance_entries', {
+      id: store.uid('fin'), business_id: order.business_id, kind: 'income',
+      description: `Pedido #${order.number} — ${order.customer_name}`,
+      category: 'Vendas', amount_cents: comumCents,
+      due_date: store.todayStr(), paid: true, order_id: order.id, created_at: now,
+    });
+    if (!first) first = entry;
+  }
+  return first;
 }
 
 // Efeitos da conclusão do pedido (primeira vez): baixa do estoque,
@@ -688,7 +721,8 @@ async function applyStockOnDelivery(order, items) {
 }
 
 // ---------- Saúde / público ----------
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: store.mode }));
+const APP_VERSION = '1.1';
+app.get('/api/health', (_req, res) => res.json({ ok: true, mode: store.mode, version: APP_VERSION }));
 
 app.get('/api/public/revendas', async (_req, res) => {
   const list = await store.listBusinesses();
@@ -741,7 +775,14 @@ app.post('/api/public/orders', async (req, res) => {
   }
   if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'O carrinho está vazio.' });
   if (items.length > 10) return res.status(400).json({ error: 'No máximo 10 itens por pedido.' });
-  const payMethod = ['pix', 'dinheiro', 'cartao', 'na_entrega', 'pix_qr', 'card_online'].includes(paymentMethod) ? paymentMethod : 'pix';
+  const payMethod = ['pix', 'dinheiro', 'cartao', 'na_entrega', 'pix_qr', 'card_online', 'gas_povo_cartao'].includes(paymentMethod) ? paymentMethod : 'pix';
+  const wantsGasPovo = items.some((it) => it && it.modality === 'gas_povo');
+  if (wantsGasPovo && payMethod !== 'gas_povo_cartao') {
+    return res.status(400).json({ error: 'Pedido com Gás do Povo é pago com o cartão do governo — selecione essa forma de pagamento.' });
+  }
+  if (!wantsGasPovo && payMethod === 'gas_povo_cartao') {
+    return res.status(400).json({ error: 'O cartão do governo vale só para o botijão P13 na aba Gás do Povo.' });
+  }
   if (payMethod === 'pix' && !biz.pix_key) {
     return res.status(400).json({ error: 'Esta revenda ainda não cadastrou a conta Pix. Escolha outro pagamento ou fale com a revenda.' });
   }
@@ -763,6 +804,8 @@ app.post('/api/public/orders', async (req, res) => {
   const products = await store.listSafe('gas_products', biz.id);
   const productById = Object.fromEntries(products.map((p) => [p.id, p]));
   let subtotal = 0;
+  let subtotalComum = 0;
+  const povoCfg = gasPovoConfig(biz);
   const lines = [];
   const qtyByProduct = {};
   for (const it of items) {
@@ -774,12 +817,23 @@ app.post('/api/public/orders', async (req, res) => {
     const product = productById[it.productId || it.product_id];
     if (!product) return res.status(400).json({ error: 'Um produto do carrinho não existe mais nesta revenda.' });
     if (product.available === false) return res.status(409).json({ error: `O produto "${product.name}" está indisponível no momento.` });
-    const mode = it.mode === 'completo' ? 'completo' : 'troca';
-    const unit = mode === 'completo' ? Number(product.price_full_cents) : Number(product.price_exchange_cents);
+    const modality = it.modality === 'gas_povo' ? 'gas_povo' : 'comum';
+    let mode = it.mode === 'completo' ? 'completo' : 'troca';
+    let unit;
+    if (modality === 'gas_povo') {
+      if (product.kind !== 'p13') return res.status(400).json({ error: 'O Gás do Povo vale só para o botijão de 13 kg (P13).' });
+      if (!povoCfg.enabled) return res.status(409).json({ error: 'Esta revenda não está vendendo Gás do Povo no momento.' });
+      if (povoCfg.price_cents <= 0) return res.status(409).json({ error: 'A revenda ainda não definiu o preço do Gás do Povo. Fale com a revenda.' });
+      mode = 'troca'; // mesmo botijão P13, na troca do vazio
+      unit = povoCfg.price_cents;
+    } else {
+      unit = mode === 'completo' ? Number(product.price_full_cents) : Number(product.price_exchange_cents);
+    }
     qtyByProduct[product.id] = (qtyByProduct[product.id] || 0) + qty;
     const lineTotal = unit * qty;
     subtotal += lineTotal;
-    lines.push({ productId: product.id, name: product.name, mode, qty, unit, lineTotal });
+    if (modality === 'comum') subtotalComum += lineTotal;
+    lines.push({ productId: product.id, name: product.name, mode, modality, qty, unit, lineTotal });
   }
   // Estoque conferido pelo TOTAL por produto (não por linha): duas linhas
   // do mesmo produto não podem somar mais do que os cheios disponíveis.
@@ -799,7 +853,8 @@ app.post('/api/public/orders', async (req, res) => {
   let coupon = null;
   if (req.body.couponCode !== undefined && String(req.body.couponCode || '').trim() !== '') {
     try {
-      const v = await validateCoupon(biz, req.body.couponCode, String(customerPhone).trim(), subtotal);
+      if (subtotalComum <= 0) return res.status(400).json({ error: 'Cupom não se aplica ao Gás do Povo.' });
+      const v = await validateCoupon(biz, req.body.couponCode, String(customerPhone).trim(), subtotalComum);
       coupon = v.coupon;
       discountCents += v.discountCents;
     } catch (e) { return res.status(400).json({ error: e.message }); }
@@ -810,7 +865,7 @@ app.post('/api/public/orders', async (req, res) => {
   if (program.active) {
     loyaltyRow = await getLoyaltyRow(biz.id, String(customerPhone).trim());
     if (loyaltyRow && Number(loyaltyRow.stamps || 0) >= program.goal) {
-      const loyaltyDiscount = Math.floor((subtotal - discountCents) * (program.discount_pct / 100));
+      const loyaltyDiscount = Math.floor(Math.max(0, subtotalComum - discountCents) * (program.discount_pct / 100));
       if (loyaltyDiscount > 0) { discountCents += loyaltyDiscount; loyaltyApplied = true; }
     }
   }
@@ -833,7 +888,7 @@ app.post('/api/public/orders', async (req, res) => {
     total_cents: total, payment_method: payMethod, payment_status: 'pending',
     payment_note: '', receipt_url: '', receipt_mime: '',
     wa_notified_json: [], status: 'received', driver_id: '', driver_token: '',
-    scheduled_for: scheduledForIso,
+    scheduled_for: scheduledForIso, has_gas_povo: wantsGasPovo,
     created_at: now, updated_at: now,
   };
   await store.create('gas_orders', order);
@@ -863,7 +918,7 @@ app.post('/api/public/orders', async (req, res) => {
   for (const l of lines) {
     await store.create('gas_order_items', {
       id: store.uid('oi'), order_id: order.id, business_id: biz.id,
-      product_id: l.productId, name: l.name, mode: l.mode,
+      product_id: l.productId, name: l.name, mode: l.mode, modality: l.modality,
       unit_price_cents: l.unit, quantity: l.qty, line_total_cents: l.lineTotal,
     });
   }
@@ -954,7 +1009,7 @@ function samePhone(a, b) {
 // ou concluído devolvem o mesmo erro genérico, sem dizer se o pedido
 // existe. A resposta traz só os dados que a página precisa (nunca o
 // token nem pedidos de outros clientes).
-const DRIVER_PAYABLE = ['dinheiro', 'cartao', 'na_entrega'];
+const DRIVER_PAYABLE = ['dinheiro', 'cartao', 'na_entrega', 'gas_povo_cartao'];
 function driverOrderPublic(order, items, business, driver) {
   return {
     number: order.number,
@@ -966,12 +1021,14 @@ function driverOrderPublic(order, items, business, driver) {
     address: order.address_json || null,
     notes: order.notes || '',
     items: (items || []).map((i) => ({
-      name: i.name, mode: i.mode, quantity: i.quantity,
+      name: i.name, mode: i.mode, modality: i.modality || 'comum', quantity: i.quantity,
       unit_price_cents: i.unit_price_cents, line_total_cents: i.line_total_cents,
     })),
     subtotal_cents: order.subtotal_cents, delivery_fee_cents: order.delivery_fee_cents,
     discount_cents: order.discount_cents, total_cents: order.total_cents,
     payment_method: order.payment_method, payment_status: order.payment_status,
+    has_gas_povo: order.has_gas_povo === true,
+    gas_povo_payment_text: business ? String(business.gas_povo_payment_text || '') : '',
     status: order.status, driver_name: driver ? driver.name : '',
     scheduled_for: order.scheduled_for || '',
   };
@@ -1114,6 +1171,7 @@ app.post('/api/businesses/register', async (req, res) => {
     delivery_fee_cents: 0, min_order_cents: 0,
     status: 'active', approved: false,
     loyalty_active: false, loyalty_goal: 10, loyalty_discount_pct: 10,
+    gas_povo_enabled: true, gas_povo_price_cents: 0, gas_povo_text: '', gas_povo_payment_text: '',
     created_at: new Date().toISOString(),
   };
   await store.createBusiness(biz);
@@ -1161,17 +1219,18 @@ app.get('/api/owner/profile', authOwner, async (req, res) => {
 
 app.post('/api/owner/profile', authOwner, async (req, res) => {
   const patch = {};
-  const strFields = ['name', 'owner_name', 'whatsapp', 'description', 'address', 'hero_title', 'hero_subtitle', 'pix_key_type', 'pix_key', 'pix_holder_name'];
+  const strFields = ['name', 'owner_name', 'whatsapp', 'description', 'address', 'hero_title', 'hero_subtitle', 'pix_key_type', 'pix_key', 'pix_holder_name', 'gas_povo_text', 'gas_povo_payment_text'];
   for (const f of strFields) if (req.body[f] !== undefined) patch[f] = String(req.body[f] || '').trim();
   if (req.body.brand_color !== undefined) {
     const c = String(req.body.brand_color || '').trim();
     if (c && !validBrandColor(c)) return res.status(400).json({ error: 'Cor inválida — use o formato #RRGGBB (ex.: #dc2626).' });
     patch.brand_color = c || DEFAULT_BRAND_COLOR;
   }
-  const intFields = ['delivery_fee_cents', 'min_order_cents'];
+  const intFields = ['delivery_fee_cents', 'min_order_cents', 'gas_povo_price_cents'];
   for (const f of intFields) {
     if (req.body[f] !== undefined) patch[f] = Math.max(0, parseInt(req.body[f], 10) || 0);
   }
+  if (req.body.gas_povo_enabled !== undefined) patch.gas_povo_enabled = req.body.gas_povo_enabled === true || req.body.gas_povo_enabled === 'true';
   if (req.body.loyalty_active !== undefined) patch.loyalty_active = req.body.loyalty_active === true || req.body.loyalty_active === 'true';
   if (req.body.loyalty_goal !== undefined) {
     const g = parseInt(req.body.loyalty_goal, 10);
@@ -1769,6 +1828,9 @@ async function buildReport(businessId, from, to, inactiveDays) {
   const cancelledCount = orders.filter((o) => inPeriod(o) && o.status === 'cancelled').length;
   const totalCents = valid.reduce((s, o) => s + (Number(o.total_cents) || 0), 0);
   const paidCents = valid.filter((o) => o.payment_status === 'paid').reduce((s, o) => s + (Number(o.total_cents) || 0), 0);
+  const gasPovoCents = valid.reduce((s, o) => s + (byOrder[o.id] || [])
+    .filter((i) => i.modality === 'gas_povo')
+    .reduce((a, i) => a + (Number(i.line_total_cents) || 0), 0), 0);
   const byType = { delivery: 0, pickup: 0 };
   for (const o of valid) if (byType[o.type] !== undefined) byType[o.type] += 1;
   const byStatus = {};
@@ -1776,8 +1838,8 @@ async function buildReport(businessId, from, to, inactiveDays) {
   const topMap = {};
   for (const o of valid) {
     for (const it of byOrder[o.id] || []) {
-      const key = it.product_id ? `prod:${it.product_id}` : `name:${it.name}`;
-      if (!topMap[key]) topMap[key] = { name: it.name, quantity: 0, total_cents: 0 };
+      const key = `${it.product_id ? `prod:${it.product_id}` : `name:${it.name}`}:${it.modality || 'comum'}`;
+      if (!topMap[key]) topMap[key] = { name: it.modality === 'gas_povo' ? `${it.name} — Gás do Povo` : it.name, quantity: 0, total_cents: 0 };
       topMap[key].quantity += Number(it.quantity) || 0;
       topMap[key].total_cents += Number(it.line_total_cents) || 0;
     }
@@ -1831,9 +1893,9 @@ async function buildReport(businessId, from, to, inactiveDays) {
       discount_cents: Number(o.discount_cents) || 0,
       delivery_fee_cents: Number(o.delivery_fee_cents) || 0,
       total_cents: Number(o.total_cents) || 0,
-      coupon_code: o.coupon_code || '',
+      coupon_code: o.coupon_code || '', has_gas_povo: o.has_gas_povo === true,
       driver_name: (driverById[o.driver_id] || {}).name || '',
-      items_summary: (byOrder[o.id] || []).map((i) => `${i.quantity}× ${i.name}`).join('; '),
+      items_summary: (byOrder[o.id] || []).map((i) => `${i.quantity}× ${i.name}${i.modality === 'gas_povo' ? ' (Gás do Povo)' : ''}`).join('; '),
     };
   });
   return {
@@ -1846,6 +1908,8 @@ async function buildReport(businessId, from, to, inactiveDays) {
       avg_ticket_cents: valid.length ? Math.round(totalCents / valid.length) : 0,
       discount_cents: valid.reduce((s, o) => s + (Number(o.discount_cents) || 0), 0),
       delivery_fee_cents: valid.reduce((s, o) => s + (Number(o.delivery_fee_cents) || 0), 0),
+      gas_povo_cents: gasPovoCents,
+      gas_comum_cents: totalCents - gasPovoCents,
       by_type: byType,
       by_status: byStatus,
     },
@@ -1892,8 +1956,8 @@ app.get('/api/owner/reports/export.csv', authOwner, async (req, res) => {
       r.by_driver.map((d) => [d.name, d.orders, d.done, (d.total_cents / 100).toFixed(2).replace('.', ',')]));
   }
   return csvRes(res, 'relatorio-pedidos.csv',
-    ['Pedido', 'Data', 'Hora', 'Cliente', 'WhatsApp', 'Tipo', 'Status', 'Pagamento', 'Situação', 'Subtotal (R$)', 'Desconto (R$)', 'Taxa (R$)', 'Total (R$)', 'Cupom', 'Entregador', 'Itens'],
-    r.orders.map((o) => [o.number, o.date_br, o.time, o.customer_name, o.customer_phone, o.type === 'delivery' ? 'Entrega' : 'Retirada', o.status, o.payment_method, o.payment_status, (o.subtotal_cents / 100).toFixed(2).replace('.', ','), (o.discount_cents / 100).toFixed(2).replace('.', ','), (o.delivery_fee_cents / 100).toFixed(2).replace('.', ','), (o.total_cents / 100).toFixed(2).replace('.', ','), o.coupon_code, o.driver_name, o.items_summary]));
+    ['Pedido', 'Data', 'Hora', 'Cliente', 'WhatsApp', 'Tipo', 'Status', 'Pagamento', 'Situação', 'Subtotal (R$)', 'Desconto (R$)', 'Taxa (R$)', 'Total (R$)', 'Cupom', 'Gás do Povo', 'Entregador', 'Itens'],
+    r.orders.map((o) => [o.number, o.date_br, o.time, o.customer_name, o.customer_phone, o.type === 'delivery' ? 'Entrega' : 'Retirada', o.status, o.payment_method, o.payment_status, (o.subtotal_cents / 100).toFixed(2).replace('.', ','), (o.discount_cents / 100).toFixed(2).replace('.', ','), (o.delivery_fee_cents / 100).toFixed(2).replace('.', ','), (o.total_cents / 100).toFixed(2).replace('.', ','), o.coupon_code, o.has_gas_povo ? 'Sim' : 'Não', o.driver_name, o.items_summary]));
 });
 
 // ---------- Importação de estoque por planilha ----------

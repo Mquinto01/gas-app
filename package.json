@@ -1,6 +1,6 @@
 {
   "name": "gas-app",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Aplicativo de revendas de gás de cozinha — pedidos de botijões (P13/P45) e água, entrega e retirada, Pix, estoque de cheios e vazios, financeiro, multi-revenda, com QR code do link do cliente",
   "main": "server.js",
   "engines": {
